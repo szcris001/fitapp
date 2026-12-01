@@ -54,12 +54,11 @@ export const listGymPaymentsQuerySchema = z.object({
   offset:     z.coerce.number().int().min(0).default(0),
 })
 
+// Pago manual (superadmin): el monto NO viene del cliente, sale del precio del plan.
+// `paidAt` acepta fecha sola (input type="date") o fecha-hora ISO.
 export const manualGymPaymentSchema = z.object({
-  gymId:          z.string().uuid(),
-  planId:         z.string().uuid(),
-  subscriptionId: z.string().optional(),
-  amount:         z.number().int().positive(),
-  currency:       z.string().max(3).default('CLP'),
-  notes:          z.string().max(300).optional(),
-  paidAt:         z.string().datetime().optional(),
+  gymId:  z.string().uuid(),
+  planId: z.string().uuid(),
+  notes:  z.string().max(300).nullish(),
+  paidAt: z.union([z.string().date(), z.string().datetime()]).nullish(),
 })

@@ -302,21 +302,26 @@ export async function expireStaleTransferPayments(now = new Date()) {
 // ─── Pago manual / reembolso (SUPER_ADMIN) ───────────────────────────────────
 
 export async function registerManualGymPayment(
-  input: { gymId: string; planId: string; amount: number; currency: string; notes?: string; paidAt?: string },
+  input: { gymId: string; planId: string; notes?: string | null; paidAt?: string | null },
   superAdminId: string,
 ) {
   const [gym, plan] = await Promise.all([
     prisma.gym.findUnique({ where: { id: input.gymId }, select: { country: true } }),
-    prisma.fitAppPlan.findUnique({ where: { id: input.planId }, select: { id: true } }),
+    prisma.fitAppPlan.findUnique({ where: { id: input.planId } }),
   ])
   if (!gym) throw new HttpError(404, 'Gimnasio no encontrado')
-  if (!plan) throw new HttpError(404, 'Plan no encontrado')
+  if (!plan || !plan.isActive) throw new HttpError(404, 'Plan no encontrado')
+  if (plan.isFree || plan.priceCLP <= 0) throw new HttpError(422, 'El plan es gratuito, no requiere pago')
+  // Fecha sola -> mediodía UTC, para que no se corra de día en la zona horaria de Chile
+  const paidAt = !input.paidAt
+    ? new Date()
+    : new Date(input.paidAt.length === 10 ? `${input.paidAt}T12:00:00Z` : input.paidAt)
   return prisma.$transaction(async (tx) => {
     const payment = await tx.gymSubscriptionPayment.create({
       data: {
-        gymId: input.gymId, planId: input.planId, amount: input.amount, currency: input.currency,
-        notes: input.notes, gateway: 'manual', status: 'PAID', country: gym.country,
-        paidAt: input.paidAt ? new Date(input.paidAt) : new Date(),
+        gymId: input.gymId, planId: plan.id, amount: plan.priceCLP, currency: 'CLP',
+        notes: input.notes || null, gateway: 'manual', status: 'PAID', country: gym.country,
+        paidAt,
         confirmedById: superAdminId, confirmedAt: new Date(),
       },
     })
