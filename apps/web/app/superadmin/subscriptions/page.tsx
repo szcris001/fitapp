@@ -63,7 +63,7 @@ export default function SubscriptionsPage() {
 
   // Payment modal
   const [payModal, setPayModal]     = useState<Sub | null>(null)
-  const [payForm, setPayForm]       = useState({ gateway: 'manual', amount: '', email: '', notes: '', paidAt: '' })
+  const [payForm, setPayForm]       = useState({ gateway: 'manual', planId: '', email: '', notes: '', paidAt: '' })
   const [paying, setPaying]         = useState(false)
   const [gymGateways, setGymGateways] = useState<string[]>(['manual'])
 
@@ -143,9 +143,15 @@ export default function SubscriptionsPage() {
   }
 
   // ── Payment modal ──
+  // Solo planes cobrables; el monto lo fija la API según el plan elegido
+  const paidPlans = plans.filter(p => p.isActive && !p.isFree && p.priceCLP > 0)
+  const selectedPlan = paidPlans.find(p => p.id === payForm.planId)
+
   const openPayModal = async (sub: Sub) => {
     setPayModal(sub)
-    setPayForm({ gateway: 'stripe', amount: String(sub.plan.priceCLP), email: sub.gym.ownerEmail ?? '', notes: '', paidAt: '' })
+    // Preselecciona el plan de la fila solo si se puede cobrar (Trial/gratis obliga a elegir)
+    const planId = paidPlans.some(p => p.id === sub.planId) ? sub.planId : ''
+    setPayForm({ gateway: 'manual', planId, email: sub.gym.ownerEmail ?? '', notes: '', paidAt: '' })
     try {
       const { data } = await api.get(`/superadmin/gym-payments/gateways/${sub.gymId}`)
       setGymGateways(['stripe', ...data.gateways.filter((g: string) => g !== 'stripe' && g !== 'flow' && g !== 'transfer')])
@@ -158,20 +164,17 @@ export default function SubscriptionsPage() {
     try {
       if (payForm.gateway === 'stripe') {
         const { data } = await api.post(`/superadmin/gyms/${payModal.gymId}/checkout`, {
-          planId: payModal.planId,
+          planId: payForm.planId,
         })
         window.open(data.checkoutUrl, '_blank')
         showToast('Link de pago Stripe generado — abierto en nueva pestaña', 'ok')
         setPayModal(null)
       } else {
         await api.post('/superadmin/gym-payments/manual', {
-          gymId:          payModal.gymId,
-          planId:         payModal.planId,
-          subscriptionId: payModal.id,
-          amount:         Number(payForm.amount),
-          currency:       'CLP',
-          notes:          payForm.notes || null,
-          paidAt:         payForm.paidAt || null,
+          gymId:  payModal.gymId,
+          planId: payForm.planId,
+          notes:  payForm.notes || null,
+          paidAt: payForm.paidAt || null,
         })
         showToast('Pago registrado', 'ok')
         setPayModal(null)
@@ -240,7 +243,7 @@ export default function SubscriptionsPage() {
             <div className="flex items-center justify-between p-5" style={{ borderBottom: '1px solid #2d2d4e' }}>
               <div>
                 <p className="text-white font-semibold text-sm">Registrar pago</p>
-                <p style={{ color: '#475569', fontSize: 12, marginTop: 2 }}>{payModal.gym.name} — {payModal.plan.name}</p>
+                <p style={{ color: '#475569', fontSize: 12, marginTop: 2 }}>{payModal.gym.name}</p>
               </div>
               <button onClick={() => setPayModal(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}><X className="w-5 h-5" /></button>
             </div>
@@ -263,12 +266,25 @@ export default function SubscriptionsPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label style={lbl}>Plan a cobrar</label>
+                  <select value={payForm.planId} onChange={e => setPayForm(f => ({ ...f, planId: e.target.value }))} style={inp}>
+                    <option value="">Elegir plan...</option>
+                    {paidPlans.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label style={lbl}>Monto (CLP)</label>
+                  <p className="text-white font-bold text-lg" style={{ padding: '6px 0' }}>
+                    {selectedPlan ? `$${selectedPlan.priceCLP.toLocaleString('es-CL')}` : '—'}
+                  </p>
+                  {selectedPlan && <p style={{ color: '#64748b', fontSize: 11 }}>{selectedPlan.durationDays} días</p>}
+                </div>
+              </div>
+
               {payForm.gateway !== 'stripe' && (
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label style={lbl}>Monto (CLP)</label>
-                    <input type="number" value={payForm.amount} onChange={e => setPayForm(f => ({ ...f, amount: e.target.value }))} style={inp} />
-                  </div>
+                <div>
                   {payForm.gateway === 'flow' ? (
                     <div>
                       <label style={lbl}>Email del pagador</label>
@@ -303,7 +319,7 @@ export default function SubscriptionsPage() {
 
               <div className="flex gap-3 pt-2">
                 <button onClick={() => setPayModal(null)} style={{ flex: 1, padding: '10px', borderRadius: 10, border: '1px solid #2d2d4e', background: 'none', color: '#94a3b8', fontSize: 14, cursor: 'pointer' }}>Cancelar</button>
-                <button onClick={handlePay} disabled={paying || (payForm.gateway === 'manual' && !payForm.amount)}
+                <button onClick={handlePay} disabled={paying || !payForm.planId}
                   style={{ flex: 2, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, padding: '10px', borderRadius: 10, border: 'none', backgroundColor: paying ? '#1e1e35' : '#7c3aed', color: paying ? '#64748b' : '#fff', fontSize: 14, fontWeight: 700, cursor: paying ? 'not-allowed' : 'pointer' }}>
                   {payForm.gateway !== 'manual' ? <ExternalLink className="w-4 h-4" /> : <Check className="w-4 h-4" />}
                   {paying ? 'Procesando...' : payForm.gateway === 'stripe' ? 'Generar link Stripe' : payForm.gateway === 'flow' ? 'Generar link Flow' : 'Registrar pago'}

@@ -790,6 +790,23 @@ describe('pago manual y reembolso (superadmin)', () => {
     expect((await app.inject({ method: 'PATCH', url: `/api/superadmin/gym-payments/${ok.json().id}/refund`, headers: auth(tok.sa) })).statusCode).toBe(409)
   })
 
+  it('manual: acepta el cuerpo que envía la web, toma el monto del plan y rechaza planes gratuitos', async () => {
+    const gym = await newGymWithSub('manweb', { status: 'SUSPENDED' })
+    const url = '/api/superadmin/gym-payments/manual'
+    const plan = await prisma.fitAppPlan.findUniqueOrThrow({ where: { id: ids.plan } })
+
+    const free = await prisma.fitAppPlan.create({ data: { name: 'Gratis manual', slug: `free-man-${crypto.randomUUID()}`, priceCLP: 0, isFree: true } })
+    const rejected = await app.inject({ method: 'POST', url, headers: auth(tok.sa), payload: { gymId: gym.id, planId: free.id, notes: null, paidAt: null } })
+    expect(rejected.statusCode).toBe(422)
+
+    // La web manda `null` en los vacíos y la fecha sin hora; un monto enviado se ignora
+    const ok = await app.inject({ method: 'POST', url, headers: auth(tok.sa), payload: { gymId: gym.id, planId: plan.id, amount: 1, notes: null, paidAt: '2026-11-30' } })
+    expect(ok.statusCode).toBe(201)
+    expect(ok.json().amount).toBe(plan.priceCLP)
+    expect(ok.json().paidAt).toBe('2026-11-30T12:00:00.000Z')
+    await prisma.fitAppPlan.delete({ where: { id: free.id } })
+  })
+
   it('refund de un pago PENDING -> 409; inexistente -> 404', async () => {
     const gym = await newGymWithSub('ref')
     const p = await prisma.gymSubscriptionPayment.create({ data: { gymId: gym.id, planId: ids.plan, amount: 1, gateway: 'transfer', status: 'PENDING' } })
