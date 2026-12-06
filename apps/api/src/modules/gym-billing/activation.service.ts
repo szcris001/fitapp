@@ -48,7 +48,8 @@ export async function activateGymSubscriptionInTx(tx: Tx, paymentId: string) {
     data: { subscriptionId: sub.id },
   })
   if (linked.count !== 1) throw new HttpError(409, 'El pago ya fue activado')
-  await tx.gym.update({ where: { id: payment.gymId }, data: { status: 'ACTIVE' } })
+  // subscriptionPlan es el slug denormalizado que muestra el listado de gimnasios: mantenerlo en sync
+  await tx.gym.update({ where: { id: payment.gymId }, data: { status: 'ACTIVE', subscriptionPlan: plan.slug } })
   return sub
 }
 
