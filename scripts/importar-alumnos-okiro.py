@@ -3,7 +3,9 @@
 Carga única de planes y alumnos de OKIRO desde el Excel exportado del sistema anterior.
 
 - Por defecto es una SIMULACIÓN: no escribe nada, solo informa qué haría.
-- Con --apply crea los planes y los alumnos (SIN correo de bienvenida) y les asigna su plan activo.
+- Con --apply crea los planes y los alumnos (SIN correo de bienvenida), les asigna su plan activo y
+  una contraseña temporal distinta a cada uno (la app los obliga a cambiarla al primer ingreso).
+  Las contraseñas quedan en un CSV local (okiro-contrasenas-temporales.csv): bórralo después de enviarlas.
 - Es repetible: no duplica planes ni alumnos que ya existen (compara nombre de plan y correo).
 - La contraseña del administrador se pide por teclado (no queda en el historial ni en archivos).
 
@@ -11,7 +13,7 @@ Uso:
   python3 scripts/importar-alumnos-okiro.py "ruta/al/excel.xlsx"            # simulación
   python3 scripts/importar-alumnos-okiro.py "ruta/al/excel.xlsx" --apply    # carga real
 """
-import argparse, getpass, json, sys, time, urllib.request, urllib.error
+import argparse, csv, getpass, json, os, secrets, sys, time, urllib.request, urllib.error
 from datetime import datetime
 import openpyxl
 
@@ -27,6 +29,15 @@ PLANES = {
     'Open Box':     dict(maxClasses=None, priceCents=60000,  durationDays=30, description='Open Box'),
 }
 # Correos que no se cargan: cuentas de prueba del sistema anterior y la administradora (ya existe en el box)
+# Sin caracteres ambiguos (0/O, 1/l/I) para que se puedan dictar o copiar sin errores
+ALFABETO = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+CSV_PASSWORDS = 'okiro-contrasenas-temporales.csv'
+
+
+def password_temporal(largo=10):
+    return ''.join(secrets.choice(ALFABETO) for _ in range(largo))
+
+
 EXCLUIR = {'coach@coach.com', 'admin@nfit.app', 'okirobox.cl@gmail.com'}
 
 
@@ -138,6 +149,15 @@ def main():
         sys.exit(f'No pude leer los usuarios ({st}): {usuarios}')
     correos_existentes = {u['email'].lower() for u in usuarios}
 
+    csv_file = writer = None
+    if a.apply:
+        nuevo = not os.path.exists(CSV_PASSWORDS)
+        fd = os.open(CSV_PASSWORDS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)  # solo tú puedes leerlo
+        csv_file = os.fdopen(fd, 'a', newline='', encoding='utf-8')
+        writer = csv.writer(csv_file)
+        if nuevo:
+            writer.writerow(['nombre', 'correo', 'telefono', 'contrasena_temporal'])
+
     cont = dict(creados=0, ya_existian=0, excluidos=0, sin_plan_activo=0, con_membresia=0)
     revisar = []
     for n, r in filas:
@@ -185,6 +205,14 @@ def main():
             if st != 201:
                 revisar.append(f'fila {n}: {nombre} — NO se pudo crear ({st}): {d}')
                 continue
+            # Contraseña temporal propia (sin correo); el sistema obliga a cambiarla al entrar
+            pwd = password_temporal()
+            st3, d3 = api.call('POST', f"/users/{d['id']}/reset-password", {'newPassword': pwd})
+            if st3 == 200:
+                writer.writerow([body['name'], correo, body.get('phone', ''), pwd])
+                csv_file.flush()
+            else:
+                revisar.append(f'fila {n}: {nombre} — creado, pero NO se pudo fijar su contraseña temporal ({st3}): {d3}')
             if asignar:
                 st2, d2 = api.call('POST', '/memberships', dict(userId=d['id'], planId=plan_id[plan], startsAt=asignar))
                 if st2 not in (200, 201):
@@ -196,6 +224,8 @@ def main():
             cont['con_membresia'] += 1
         cont['creados'] += 1
 
+    if csv_file:
+        csv_file.close()
     print('\n== Resumen ==')
     print(f"  Alumnos {'creados' if a.apply else 'a crear'}: {cont['creados']} (con plan asignado: {cont['con_membresia']})")
     print(f"  Ya existían en OKIRO (se omiten): {cont['ya_existian']}")
@@ -205,6 +235,9 @@ def main():
         print(f'\n== A revisar ({len(revisar)}) ==')
         for x in revisar:
             print('  -', x)
+    if a.apply:
+        print(f'\nContraseñas temporales en: {os.path.abspath(CSV_PASSWORDS)}')
+        print('Mándaselas a cada alumno (nombre, correo y contraseña) y luego borra ese archivo.')
     if not a.apply:
         print('\nNo se escribió nada. Si todo se ve bien, repite el comando agregando --apply.')
 
