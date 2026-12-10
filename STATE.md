@@ -174,6 +174,10 @@ De paso, dos fixes de CI sin relación con la feature, encontrados porque bloque
 
 ## payments-specialist
 
+**2026-12-09 — PR #158 y #161 mergeados a `master`**. Modo directo. #158: página pública `/privacidad` (`apps/web/app/privacidad/`, contacto `contacto@tribu-box.cl` por Cloudflare Email Routing, probado) y `docs/GUIA_INSTALACION_ALUMNOS.md`. #161: la pestaña Pagos de superadmin muestra el plan pagado (`GET /superadmin/gym-payments` agrega `plan: {id,name}`). Se coló `apps/mobile/qr-dev.html` por error en #161 (solo tenía una IP local); se quita del índice y se agrega al `.gitignore`.
+
+**2026-12-06 — PR #160 mergeado a `master` (`22c392bd8`): el plan del gym no se actualizaba al pagar**. Modo directo. `activateGymSubscriptionInTx` ahora sincroniza `Gym.subscriptionPlan` (campo denormalizado que lee el listado de gimnasios); migración de datos `20261206000000_sync_gym_subscription_plan` repara los gyms desfasados. Pendiente: eliminar el alias de Flow `/superadmin/gym-payments/flow/confirm` (Cristian: lo resolvemos juntos al final).
+
 **2026-12-04 — PR #159 mergeado a `master`: `pnpm audit` volvía a fallar (avisos nuevos)**. Modo directo. Overrides en `pnpm-workspace.yaml`: `ws@8 >=8.23.0`, `ws@7 >=7.5.14`, nuevo `cross-spawn@7 >=7.1.0` (solo tooling: Prisma CLI y Expo CLI). Audit con código 0.
 
 **2026-11-30 — PR #157 mergeado a `master` (`a95df513d`): el pago manual de suscripción funcionaba mal ("Datos inválidos") y pedía monto a mano**. Modo directo. `gym-billing.schema.ts` (`manualGymPaymentSchema`: `planId` en vez de `amount`, `notes`/`paidAt` aceptan null y fecha sola), `registerManualGymPayment` toma el monto de `plan.priceCLP` (plan inactivo 404, gratuito o precio 0 -> 422); web `superadmin/subscriptions` elige "Plan a cobrar" y muestra monto y duración de solo lectura. Decidido por Cristian: precio fijo del plan, sin monto manual.
