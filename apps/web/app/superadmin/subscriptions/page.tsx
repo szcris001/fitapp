@@ -27,7 +27,7 @@ function apiErr(err: any, fallback = 'Error inesperado') {
 
 type Plan = { id: string; slug: string; name: string; description: string | null; priceCLP: number; priceUSD: number; durationDays: number; features: string[]; isActive: boolean; isFree: boolean; color: string | null }
 type Sub  = { id: string; gymId: string; planId: string; status: string; startsAt: string; endsAt: string; gym: any; plan: Plan; payments: any[] }
-type Payment = { id: string; gymId: string; amount: number; currency: string; gateway: string; status: string; paidAt: string | null; notes: string | null; createdAt: string; gym: any; receiptUrl?: string | null; reference?: string | null; rejectionReason?: string | null }
+type Payment = { id: string; gymId: string; amount: number; currency: string; gateway: string; status: string; paidAt: string | null; notes: string | null; createdAt: string; gym: any; plan?: { id: string; name: string } | null; receiptUrl?: string | null; reference?: string | null; rejectionReason?: string | null }
 
 const STATUS_COLORS: Record<string, { bg: string; color: string }> = {
   ACTIVE:    { bg: '#14532d', color: '#4ade80' },
@@ -546,7 +546,7 @@ export default function SubscriptionsPage() {
           <table className="w-full">
             <thead>
               <tr className="border-b" style={{ borderColor: '#2d2d4e', backgroundColor: '#0f0f1a' }}>
-                {['Gimnasio', 'Monto', 'Gateway', 'Estado', 'Fecha', 'Notas', 'Acciones'].map(h => (
+                {['Gimnasio', 'Plan', 'Monto', 'Gateway', 'Estado', 'Fecha', 'Notas', 'Acciones'].map(h => (
                   <th key={h} className="text-left text-xs font-semibold uppercase tracking-wide px-5 py-3.5" style={{ color: '#64748b' }}>{h}</th>
                 ))}
               </tr>
@@ -562,6 +562,7 @@ export default function SubscriptionsPage() {
                       <p className="text-sm font-medium text-white">{p.gym?.name ?? '—'}</p>
                       <p style={{ color: '#475569', fontSize: 11 }}>{p.gym?.country}</p>
                     </td>
+                    <td className="px-5 py-4 text-sm text-white">{p.plan?.name ?? '—'}</td>
                     <td className="px-5 py-4 text-sm font-semibold text-white">${p.amount.toLocaleString('es-CL')} {p.currency}</td>
                     <td className="px-5 py-4">
                       <span style={{ fontSize: 12, color: '#94a3b8' }}>
@@ -602,7 +603,7 @@ export default function SubscriptionsPage() {
                 )
               })}
               {payments.length === 0 && (
-                <tr><td colSpan={7} className="text-center py-12 text-slate-600 text-sm">No hay pagos registrados</td></tr>
+                <tr><td colSpan={8} className="text-center py-12 text-slate-600 text-sm">No hay pagos registrados</td></tr>
               )}
             </tbody>
           </table>
