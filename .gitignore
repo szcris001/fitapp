@@ -52,3 +52,4 @@ apps/web/public/videos/*
 qa/reports/*
 !qa/reports/.gitkeep
 apps/mobile/qr-dev.html
+okiro-contrasenas-temporales.csv

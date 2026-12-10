@@ -135,7 +135,9 @@ export async function userRoutes(app: FastifyInstance) {
     const parsed = createUserSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: 'Datos inválidos', details: parsed.error.flatten() })
     try {
-      return reply.status(201).send(await createUser(user.gymId, parsed.data))
+      // ?sendWelcome=false omite el correo de bienvenida (por defecto se envía)
+      const sendWelcome = (request.query as { sendWelcome?: string } | undefined)?.sendWelcome !== 'false'
+      return reply.status(201).send(await createUser(user.gymId, parsed.data, { sendWelcome }))
     } catch (err: any) {
       return reply.status(400).send({ error: err.message })
     }
