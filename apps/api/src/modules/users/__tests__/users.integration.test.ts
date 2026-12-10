@@ -515,6 +515,21 @@ describe('Users: POST /api/users — crear usuario', () => {
     expect(res.statusCode).toBe(401)
   })
 
+  it('?sendWelcome=false crea el alumno sin mandar correo de bienvenida', async () => {
+    sendEmail.mockClear()
+    const email = 'qa-users-sin-correo@test.local'
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/users?sendWelcome=false',
+      headers: { authorization: `Bearer ${adminAToken}` },
+      payload: { name: 'Alumno Sin Correo', email },
+    })
+    expect(res.statusCode).toBe(201)
+    expect(sendEmail).not.toHaveBeenCalled()
+    expect(await prisma.passwordResetToken.count({ where: { user: { email } } })).toBe(0)
+    await prisma.user.deleteMany({ where: { email } })
+  })
+
   it('MEMBER intenta crear usuario → 403', async () => {
     const res = await app.inject({
       method: 'POST',

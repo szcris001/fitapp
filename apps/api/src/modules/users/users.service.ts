@@ -83,7 +83,9 @@ export async function getUserById(gymId: string, userId: string) {
   return { ...user, benchmarkHistory }
 }
 
-export async function createUser(gymId: string | null, data: CreateUserInput) {
+// sendWelcome=false: alta sin correo (cargas masivas, ej. migrar alumnos de otro sistema); el alumno
+// entra luego con "¿Olvidaste tu contraseña?".
+export async function createUser(gymId: string | null, data: CreateUserInput, opts: { sendWelcome?: boolean } = {}) {
   if (!gymId) throw new Error('Operación no permitida: el usuario no tiene un gimnasio asignado')
 
   const roleLabel: Record<string, string> = { MEMBER: 'alumno', COACH: 'coach', ADMIN: 'administrador' }
@@ -126,6 +128,8 @@ export async function createUser(gymId: string | null, data: CreateUserInput) {
   } catch (err) {
     handlePrismaError(err)
   }
+
+  if (opts.sendWelcome === false) return created
 
   try {
     const gym = await prisma.gym.findUnique({ where: { id: gymId }, select: { name: true } })
