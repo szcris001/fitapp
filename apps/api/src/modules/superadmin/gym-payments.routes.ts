@@ -36,7 +36,13 @@ export async function gymPaymentsRoutes(app: FastifyInstance) {
         }),
         prisma.gymSubscriptionPayment.count({ where }),
       ])
-      return reply.send({ payments, total })
+      // El pago guarda solo planId (sin relación en el esquema): se resuelve el nombre aparte
+      const plans = await prisma.fitAppPlan.findMany({
+        where: { id: { in: [...new Set(payments.map(p => p.planId))] } },
+        select: { id: true, name: true },
+      })
+      const planById = new Map(plans.map(pl => [pl.id, pl]))
+      return reply.send({ payments: payments.map(p => ({ ...p, plan: planById.get(p.planId) ?? null })), total })
     } catch (err) { return sendBillingError(reply, err) }
   })
 

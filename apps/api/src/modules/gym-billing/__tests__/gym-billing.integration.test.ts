@@ -787,6 +787,10 @@ describe('pago manual y reembolso (superadmin)', () => {
     // el plan que muestra el listado de gimnasios debe ser el del pago
     expect(gymAfter.subscriptionPlan).toBe((await prisma.fitAppPlan.findUniqueOrThrow({ where: { id: ids.plan } })).slug)
     expect(await prisma.gymSubscription.count({ where: { gymId: gym.id, status: 'ACTIVE' } })).toBe(1)
+    // el listado de pagos informa el plan pagado
+    const list = await app.inject({ method: 'GET', url: `/api/superadmin/gym-payments?gymId=${gym.id}`, headers: auth(tok.sa) })
+    const planName = (await prisma.fitAppPlan.findUniqueOrThrow({ where: { id: ids.plan } })).name
+    expect(list.json().payments[0].plan).toEqual({ id: ids.plan, name: planName })
 
     const refund = await app.inject({ method: 'PATCH', url: `/api/superadmin/gym-payments/${ok.json().id}/refund`, headers: auth(tok.sa) })
     expect(refund.json().status).toBe('REFUNDED')
