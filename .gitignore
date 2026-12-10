@@ -51,3 +51,4 @@ apps/web/public/videos/*
 # Recorridos exploratorios (capturas pesadas; el resumen se publica como Artifact)
 qa/reports/*
 !qa/reports/.gitkeep
+apps/mobile/qr-dev.html

@@ -2,13 +2,11 @@
 
 Texto pensado para mandar por WhatsApp o imprimir en el box. Sin tecnicismos.
 
-> Antes de enviarla: reemplaza `ENLACE_APK` por el enlace de descarga y completa `NOMBRE_DEL_BOX` (el nombre que se escribe en el campo "Gimnasio" al entrar).
-
 ---
 
 ## Android
 
-1. **Abre este enlace desde tu celular:** ENLACE_APK
+1. **Abre este enlace desde tu celular:** https://expo.dev/artifacts/eas/9-ztbrV1F7WhwLfJMuanSmdSsv3EJelnd72BmOMDalg.apk
 2. Toca **Instalar** (o **Descargar**).
 3. Si Android avisa que "por seguridad, el teléfono no puede instalar apps de esta fuente", toca **Configuración** y activa **Permitir desde esta fuente**. Vuelve atrás.
 4. Si aparece **"Se bloqueó la app para proteger tu dispositivo"** (Google Play Protect), toca **Instalar de todas formas** (el texto de arriba del botón azul, **no** "Entendido"). Es normal: la app aún no está en Google Play.
@@ -23,7 +21,7 @@ Texto pensado para mandar por WhatsApp o imprimir en el box. Sin tecnicismos.
 ## Primer ingreso
 
 1. Abre **Tribu-Box**.
-2. En **Gimnasio** escribe `NOMBRE_DEL_BOX` (si el campo dice "opcional" y no lo tienes claro, déjalo vacío).
+2. En **Gimnasio** escribe `okiro` (si el campo dice "opcional" y no lo tienes claro, déjalo vacío).
 3. En **Email** pon el correo con el que te inscribió el box.
 4. En **Contraseña** pon la que te envió el box por correo. La app te pedirá cambiarla en el primer ingreso.
 5. Acepta las **notificaciones** si quieres recibir avisos de tus clases.
