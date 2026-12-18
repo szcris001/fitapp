@@ -40,7 +40,7 @@ overrides:
   fast-jwt@6: ">=6.3.1 <7"
   effect@3: ">=3.22.1 <4"
   follow-redirects@1: ">=1.16.2 <2"
-  vite@8: ">=8.3.3 <9"
+  vite@8: ">=8.3.7 <9"
   decode-uri-component@0: ">=0.5.1 <1"
   node-forge@1: ">=1.4.1 <2"
   cross-spawn@7: ">=7.1.0 <8"
