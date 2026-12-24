@@ -396,6 +396,7 @@ describe('POST /gyms/me/subscription/checkout', () => {
     // la página real es /dashboard/settings/subscription (/dashboard/subscription no existe)
     expect(sent.urlReturn).toMatch(/\/dashboard\/settings\/subscription\?payment=/)
     expect(sent.commerceOrder).toBe(`SUB-${body.paymentId}`)
+    expect(sent.subject).toMatch(/^Suscripción Tribu-Box /)
 
     const row = await prisma.gymSubscriptionPayment.findUniqueOrThrow({ where: { id: body.paymentId } })
     expect(row).toMatchObject({ status: 'PENDING', gateway: 'flow', amount: 30000, gatewayOrderId: `SUB-${body.paymentId}` })

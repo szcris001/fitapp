@@ -162,7 +162,7 @@ async function createFlowCheckout(
   const params: Record<string, string> = {
     apiKey: cfg.apiKey,
     commerceOrder,
-    subject: `Suscripción FitApp ${plan.name}`,
+    subject: `Suscripción Tribu-Box ${plan.name}`,
     currency: 'CLP',
     amount: String(plan.priceCLP),
     email,
