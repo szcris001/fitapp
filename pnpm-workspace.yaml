@@ -33,7 +33,7 @@ overrides:
   form-data@4: ">=4.0.6 <5"
   "@xmldom/xmldom@0.8": ">=0.8.13 <0.9"
   browserslist@4: ">=4.28.7 <5"
-  mysql2@3: ">=3.22.0 <4"
+  mysql2@3: ">=3.25.0 <4"
   "@fastify/busboy@3": ">=3.2.2 <4"
   source-map-js@1: ">=1.2.2 <2"
   compression@1: ">=1.8.2 <2"
@@ -56,6 +56,9 @@ overrides:
 #   no corre en producción); la versión de zod que SÍ corre en runtime (apps/api, 4.x)
 #   ya se actualizó a la parchada. El override simple no sirve acá porque son dos majors
 #   de zod resueltos en paralelo (3.x vía expo, 4.x directo en apps/api).
+# - GHSA-42h4-gpjh-8xhf / GHSA-67qx-9g9r-35qr domutils: lo usa react-native-svg (css-select)
+#   para parsear CSS de SVG propios de la app mobile, nunca documentos de terceros; el fix
+#   exige domutils 4 (major) y css-select usa 3. Revisar al actualizar react-native-svg.
 # node-forge (GHSA-86w9-cpqp-85rv y las 3 nuevas de 2026-10-31) ya tiene parche
 # (>=1.4.1) — se sacó de acá y pasó a un override real arriba.
 auditConfig:
@@ -65,3 +68,5 @@ auditConfig:
     - GHSA-w3rx-r6r6-pgpr
     - GHSA-vfj7-8cjw-p6xm
     - GHSA-mrhx-c7xc-m3w5
+    - GHSA-42h4-gpjh-8xhf
+    - GHSA-67qx-9g9r-35qr
