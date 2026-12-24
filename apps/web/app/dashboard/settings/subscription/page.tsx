@@ -170,7 +170,7 @@ export default function GymSubscriptionPage() {
       </section>
 
       {paying && sub && (
-        <SubscriptionPayModal planId={sub.planId} onClose={() => { setPaying(false); load() }} />
+        <SubscriptionPayModal planId={sub.planId} onChange={load} onClose={() => { setPaying(false); load() }} />
       )}
     </div>
   )

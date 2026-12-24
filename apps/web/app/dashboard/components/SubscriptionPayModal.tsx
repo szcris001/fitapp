@@ -23,7 +23,7 @@ function errMsg(err: any, fallback: string): string {
   return typeof e === 'string' ? e : fallback
 }
 
-export default function SubscriptionPayModal({ planId, onClose }: { planId: string; onClose: () => void }) {
+export default function SubscriptionPayModal({ planId, onClose, onChange }: { planId: string; onClose: () => void; onChange?: () => void }) {
   const [options, setOptions] = useState<GatewayOption[] | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -60,6 +60,7 @@ export default function SubscriptionPayModal({ planId, onClose }: { planId: stri
       form.append('file', file)
       await api.post(`/gyms/me/subscription/payments/${transfer.paymentId}/receipt`, form)
       setUploaded(true)
+      onChange?.() // refresca el historial de atrás: si no, seguía diciendo "falta el comprobante"
     } catch (err) {
       setError(errMsg(err, 'No se pudo subir el comprobante (JPG, PNG, WebP o PDF de hasta 5 MB).'))
     } finally {
