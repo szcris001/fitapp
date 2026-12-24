@@ -130,7 +130,7 @@ export async function createGymCheckout(
 }
 
 async function createFlowCheckout(
-  gym: { id: string; country: string; ownerEmail: string | null },
+  gym: { id: string; name: string; country: string; ownerEmail: string | null },
   plan: { id: string; name: string; priceCLP: number },
   userId: string,
 ): Promise<GymCheckoutResult> {
@@ -162,7 +162,8 @@ async function createFlowCheckout(
   const params: Record<string, string> = {
     apiKey: cfg.apiKey,
     commerceOrder,
-    subject: `Suscripción Tribu-Box ${plan.name}`,
+    // El nombre del gimnasio va en la glosa: en Flow el pagador figura por su correo
+    subject: `Suscripción Tribu-Box ${plan.name} - ${gym.name.replace(/\s+/g, ' ').trim().slice(0, 60)}`,
     currency: 'CLP',
     amount: String(plan.priceCLP),
     email,
