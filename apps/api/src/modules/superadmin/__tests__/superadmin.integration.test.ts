@@ -909,6 +909,41 @@ describe('Superadmin: GET /api/superadmin/gyms/:id', () => {
   })
 })
 
+describe('Superadmin: PATCH /api/superadmin/gyms/:id con plan personalizado', () => {
+  let app: FastifyInstance
+  let customSlug: string
+
+  beforeAll(async () => {
+    app = await buildApp()
+    customSlug = `plan_qa_${Date.now()}`
+    await prisma.fitAppPlan.create({ data: { slug: customSlug, name: 'QA personalizado', priceCLP: 350, priceUSD: 0, durationDays: 1, features: [] } })
+  })
+  afterAll(async () => {
+    await prisma.gym.update({ where: { id: ctrlGymId }, data: { subscriptionPlan: 'trial' } })
+    await prisma.fitAppPlan.deleteMany({ where: { slug: customSlug } })
+    await app.close()
+  })
+
+  const patch = (payload: object) => app.inject({
+    method: 'PATCH', url: `/api/superadmin/gyms/${ctrlGymId}`,
+    headers: { authorization: `Bearer ${superAdminToken}` }, payload,
+  })
+
+  it('acepta un plan personalizado existente (plan_<n>) y lo guarda', async () => {
+    const res = await patch({ subscriptionPlan: customSlug })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().subscriptionPlan).toBe(customSlug)
+  })
+
+  it('plan inexistente → 400 y el gym no cambia', async () => {
+    const res = await patch({ subscriptionPlan: 'plan_no_existe' })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toMatch(/plan/i)
+    const gym = await prisma.gym.findUniqueOrThrow({ where: { id: ctrlGymId }, select: { subscriptionPlan: true } })
+    expect(gym.subscriptionPlan).toBe(customSlug)
+  })
+})
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Suite 8: FitApp Plans CRUD
 // ─────────────────────────────────────────────────────────────────────────────

@@ -9,13 +9,17 @@ import { createGymSubscriptionCheckout, getGymSubscriptionStatus } from '../paym
 import { logger } from '../../lib/logger'
 import { seedDefaultPillarsForGym } from '../pillars/pillars.service'
 
+// Los planes personalizados creados en el panel tienen slug `plan_<n>`: no se puede limitar a los
+// cuatro de sistema. Que el slug exista en FitAppPlan se verifica en cada handler.
+const planSlugSchema = z.string().min(1).max(64).regex(/^[a-z0-9_]+$/)
+
 const createGymSchema = z.object({
   gymName: z.string().min(2),
   gymSlug: z.string().min(2).regex(/^[a-z0-9-]+$/),
   adminName: z.string().min(2),
   adminEmail: z.string().email().toLowerCase(),
   adminPassword: z.string().min(6),
-  subscriptionPlan: z.enum(['trial', 'go_pro', 'business', 'business_pro']).default('trial'),
+  subscriptionPlan: planSlugSchema.default('trial'),
   trialDays: z.number().int().min(0).default(30),
 })
 
@@ -118,6 +122,9 @@ export async function superAdminRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.status(400).send({ error: 'Datos inválidos', details: parsed.error.flatten() })
 
     const { gymName, gymSlug, adminName, adminEmail, adminPassword, subscriptionPlan, trialDays } = parsed.data
+    if (!await prisma.fitAppPlan.findFirst({ where: { slug: subscriptionPlan }, select: { id: true } })) {
+      return reply.status(400).send({ error: 'El plan indicado no existe' })
+    }
 
     // Solo bloquea si el slug está en uso por un gym NO eliminado. Si el dueño
     // del slug está en el historial (soft delete), se lo liberamos dentro de la
@@ -345,7 +352,7 @@ export async function superAdminRoutes(app: FastifyInstance) {
     name:             z.string().min(2).optional(),
     slug:             z.string().min(2).regex(/^[a-z0-9-]+$/).optional(),
     ownerEmail:       z.string().email().optional().nullable(),
-    subscriptionPlan: z.enum(['trial', 'go_pro', 'business', 'business_pro']).optional(),
+    subscriptionPlan: planSlugSchema.optional(),
     status:           z.enum(['ACTIVE', 'SUSPENDED', 'TRIAL']).optional(),
     address:          z.string().optional().nullable(),
     phone:            z.string().optional().nullable(),
@@ -362,6 +369,11 @@ export async function superAdminRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.status(400).send({ error: 'Datos inválidos', details: parsed.error.flatten() })
 
     const { adminName, adminEmail, ...gymData } = parsed.data
+
+    if (gymData.subscriptionPlan
+      && !await prisma.fitAppPlan.findFirst({ where: { slug: gymData.subscriptionPlan }, select: { id: true } })) {
+      return reply.status(400).send({ error: 'El plan indicado no existe' })
+    }
 
     if (gymData.slug) {
       const conflict = await prisma.gym.findFirst({ where: { slug: gymData.slug, NOT: { id } } })
