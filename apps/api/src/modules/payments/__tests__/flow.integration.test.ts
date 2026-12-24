@@ -30,6 +30,7 @@ import jwt from '@fastify/jwt'
 import bcrypt from 'bcryptjs'
 import { paymentRoutes } from '../payments.routes'
 import { prisma } from '../../../lib/prisma'
+import { logger } from '../../../lib/logger'
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 
@@ -256,8 +257,7 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
   it('plan inexistente (UUID válido, no existe en DB) → 400 "Plan no encontrado"', async () => {
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ token: 'tok_test_noop', url: 'https://sandbox.flow.cl/...', flowOrder: 99 }),
-      text: async () => '',
+      text: async () => JSON.stringify(({ token: 'tok_test_noop', url: 'https://sandbox.flow.cl/...', flowOrder: 99 })),
     } as Response)
 
     const res = await app.inject({
@@ -286,7 +286,7 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
     expect(res.json().error).toBeDefined()
   })
 
-  it('Flow API responde error (ok: false) → 400 error propagado al cliente', async () => {
+  it('Flow API responde error (ok: false) → 400 mensaje genérico (no filtra el cuerpo)', async () => {
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: false,
       text: async () => 'Internal Server Error from Flow',
@@ -301,14 +301,14 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
 
     expect(res.statusCode).toBe(400)
     const body = res.json()
-    expect(body.error).toMatch(/flow error/i)
+    expect(body.error).toBe('El pago online no está disponible por ahora')
+    expect(JSON.stringify(body)).not.toContain('Internal Server Error')
   })
 
   it('Flow API devuelve code !== 0 → 400 con mensaje de error de Flow', async () => {
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ code: 1, message: 'Error de Flow: comercio inválido' }),
-      text: async () => '',
+      text: async () => JSON.stringify(({ code: 1, message: 'Error de Flow: comercio inválido' })),
     } as Response)
 
     const res = await app.inject({
@@ -328,12 +328,11 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
     const flowToken = 'tok_test_123'
     vi.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
-      json: async () => ({
+      text: async () => JSON.stringify(({
         token: flowToken,
         url: 'https://sandbox.flow.cl/flow/app',
         flowOrder: 42,
-      }),
-      text: async () => '',
+      })),
     } as Response)
 
     const res = await app.inject({
@@ -361,8 +360,7 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
       call += 1
       return {
         ok: true,
-        json: async () => ({ token: `tok_parallel_${call}`, url: 'https://sandbox.flow.cl/flow/app', flowOrder: call }),
-        text: async () => '',
+        text: async () => JSON.stringify(({ token: `tok_parallel_${call}`, url: 'https://sandbox.flow.cl/flow/app', flowOrder: call })),
       } as Response
     })
 
@@ -393,8 +391,7 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
       capturedOptions = options
       return {
         ok: true,
-        json: async () => ({ token: flowToken, url: 'https://sandbox.flow.cl/flow/app', flowOrder: 77 }),
-        text: async () => '',
+        text: async () => JSON.stringify(({ token: flowToken, url: 'https://sandbox.flow.cl/flow/app', flowOrder: 77 })),
       } as Response
     })
 
@@ -440,6 +437,91 @@ async function createFlowCheckoutRecord(token: string, userId = memberAId, planI
 }
 
 // ─── Suite 2: POST /payments/callback/flow ────────────────────────────────────
+
+describe('Flow: URL pública de confirmación (BACKEND_URL / PUBLIC_API_URL)', () => {
+  let app: FastifyInstance
+  const saved = { b: process.env.BACKEND_URL, p: process.env.PUBLIC_API_URL, n: process.env.NODE_ENV }
+
+  beforeAll(async () => { app = await buildApp() })
+  afterAll(async () => { await app.close() })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const [k, v] of [['BACKEND_URL', saved.b], ['PUBLIC_API_URL', saved.p], ['NODE_ENV', saved.n]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v
+    }
+  })
+
+  const checkout = () => app.inject({
+    method: 'POST', url: '/api/payments/checkout/flow',
+    headers: { authorization: `Bearer ${memberAToken}` }, payload: { planId: planAId },
+  })
+
+  async function capturedConfirmation(): Promise<string> {
+    let body = ''
+    vi.spyOn(global, 'fetch').mockImplementationOnce(async (_u: any, o?: RequestInit) => {
+      body = o!.body as string
+      return { ok: true, status: 200, text: async () => JSON.stringify({ token: `tok_url_${crypto.randomBytes(4).toString('hex')}`, url: 'https://sandbox.flow.cl/x', flowOrder: 1 }) } as Response
+    })
+    const res = await checkout()
+    expect(res.statusCode).toBe(200)
+    return new URLSearchParams(body).get('urlConfirmation')!
+  }
+
+  it('sin BACKEND_URL usa PUBLIC_API_URL (y quita la barra final)', async () => {
+    delete process.env.BACKEND_URL
+    process.env.PUBLIC_API_URL = 'https://api.ejemplo.test/'
+    expect(await capturedConfirmation()).toBe('https://api.ejemplo.test/api/payments/callback/flow')
+  })
+
+  it('BACKEND_URL tiene prioridad sobre PUBLIC_API_URL', async () => {
+    process.env.BACKEND_URL = 'https://backend.ejemplo.test'
+    process.env.PUBLIC_API_URL = 'https://api.ejemplo.test'
+    expect(await capturedConfirmation()).toBe('https://backend.ejemplo.test/api/payments/callback/flow')
+  })
+
+  it('en dev/test sin ninguna variable cae a localhost:3001', async () => {
+    delete process.env.BACKEND_URL
+    delete process.env.PUBLIC_API_URL
+    expect(await capturedConfirmation()).toBe('http://localhost:3001/api/payments/callback/flow')
+  })
+
+  it('producción sin ninguna variable → no llama a Flow, error genérico y log', async () => {
+    delete process.env.BACKEND_URL
+    delete process.env.PUBLIC_API_URL
+    process.env.NODE_ENV = 'production'
+    const fetchSpy = vi.spyOn(global, 'fetch')
+    const errSpy = vi.spyOn(logger, 'error')
+
+    const res = await checkout()
+
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toBe('El pago online no está disponible por ahora')
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(errSpy).toHaveBeenCalled()
+  })
+
+  it('Flow responde HTML 403 → error genérico al cliente y log con estado/content-type/inicio del cuerpo', async () => {
+    const html = '<html>\n<body>\n  <h1>403 Forbidden</h1>\n</body></html>'
+    vi.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: false, status: 403,
+      headers: new Headers({ 'content-type': 'text/html' }),
+      text: async () => html,
+    } as Response)
+    const errSpy = vi.spyOn(logger, 'error')
+
+    const res = await checkout()
+
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toBe('El pago online no está disponible por ahora')
+    expect(JSON.stringify(res.json())).not.toContain('Forbidden')
+    const [ctx] = errSpy.mock.calls.find(c => /no es JSON/.test(String(c[1])))! as [any, string]
+    expect(ctx.httpStatus).toBe(403)
+    expect(ctx.contentType).toBe('text/html')
+    expect(ctx.bodyStart).toBe('<html> <body> <h1>403 Forbidden</h1> </body></html>')
+    expect(JSON.stringify(ctx)).not.toContain(FLOW_SECRET_KEY)
+  })
+})
 
 describe('Flow: POST /api/payments/callback/flow', () => {
   let app: FastifyInstance

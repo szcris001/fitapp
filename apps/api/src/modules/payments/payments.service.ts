@@ -16,6 +16,23 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+const GATEWAY_UNAVAILABLE_MSG = 'El pago online no está disponible por ahora'
+
+/**
+ * Base pública de la API para callbacks/webhooks de las pasarelas (sin barra final).
+ * BACKEND_URL || PUBLIC_API_URL. En producción, sin ninguna → error (una pasarela no
+ * puede llamar a localhost: Flow responde 403). En dev/test cae a http://localhost:3001.
+ */
+export function publicApiBase(): string {
+  const raw = process.env.BACKEND_URL || process.env.PUBLIC_API_URL
+  if (raw) return raw.replace(/\/+$/, '')
+  if (process.env.NODE_ENV === 'production') {
+    logger.error('[payments] Ni BACKEND_URL ni PUBLIC_API_URL están definidas: no se puede crear el pago (las pasarelas no pueden llamar a localhost)')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
+  return 'http://localhost:3001'
+}
+
 async function getGym(gymId: string) {
   const gym = await prisma.gym.findUnique({ where: { id: gymId } })
   if (!gym) throw new Error('Gimnasio no encontrado')
@@ -342,7 +359,7 @@ export async function createMercadoPagoCheckout(gymId: string, planId: string, u
 
   // gymId en la URL: el webhook consulta solo las credenciales de este gym (el pago se
   // valida igual contra MP y external_reference, así que un gymId falso no sirve)
-  const notificationUrl = `${process.env.BACKEND_URL || process.env.PUBLIC_API_URL || 'http://localhost:3001'}/api/payments/webhook/mercadopago?gymId=${gymId}`
+  const notificationUrl = `${publicApiBase()}/api/payments/webhook/mercadopago?gymId=${gymId}`
   const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000'
   const isLocalhost = frontendUrl.includes('localhost')
 
@@ -548,6 +565,7 @@ export async function createFlowCheckout(gymId: string, planId: string, userId: 
     ? 'https://sandbox.flow.cl/api'
     : 'https://www.flow.cl/api'
 
+  const confirmationBase = publicApiBase() // antes de armar nada: en prod sin URL pública no se llama a Flow
   const params: Record<string, string> = {
     apiKey: cfg.apiKey,
     commerceOrder,
@@ -556,7 +574,7 @@ export async function createFlowCheckout(gymId: string, planId: string, userId: 
     amount: String(Math.round(toMajorUnits(plan.priceCents, plan.currency))),
     email: user.email,
     paymentMethod: '9', // all methods
-    urlConfirmation: `${process.env.BACKEND_URL || 'http://localhost:3001'}/api/payments/callback/flow`,
+    urlConfirmation: `${confirmationBase}/api/payments/callback/flow`,
     urlReturn: `${process.env.FRONTEND_URL}/payment/success`,
   }
   params.s = flowSign(params, cfg.secretKey)
@@ -568,9 +586,21 @@ export async function createFlowCheckout(gymId: string, planId: string, userId: 
     body: form.toString(),
   })
 
-  if (!res.ok) throw new Error(`Flow error: ${await res.text()}`)
-
-  const data = await res.json() as any
+  const raw = await res.text()
+  let data: any
+  try {
+    data = JSON.parse(raw)
+  } catch {
+    logger.error(
+      { gymId, httpStatus: res.status, contentType: res.headers?.get?.('content-type') ?? null, bodyStart: raw.replace(/\s+/g, ' ').slice(0, 300) },
+      '[payments] Flow payment/create devolvió una respuesta que no es JSON',
+    )
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
+  if (!res.ok) {
+    logger.error({ gymId, httpStatus: res.status, flowCode: data?.code, flowMessage: data?.message }, '[payments] Flow payment/create respondió error')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
   if (data.code && data.code !== 0) throw new Error(`Flow: ${data.message}`)
 
   await recordCheckout('flow', data.token, gymId, userId, plan)
@@ -620,7 +650,7 @@ export async function createKhipuCheckout(gymId: string, planId: string, userId:
     payer_email: user.email,
     return_url: `${process.env.FRONTEND_URL}/payment/success`,
     cancel_url: `${process.env.FRONTEND_URL}/payment/cancelled`,
-    notify_url: `${process.env.BACKEND_URL || 'http://localhost:3001'}/api/payments/callback/khipu`,
+    notify_url: `${publicApiBase()}/api/payments/callback/khipu`,
   })
 
   const body = params.toString()
@@ -715,7 +745,7 @@ export async function createPayUCheckout(gymId: string, planId: string, userId: 
     test: cfg.sandbox ? '1' : '0',
     buyerEmail: user.email,
     buyerFullName: user.name,
-    confirmationUrl: `${process.env.BACKEND_URL || 'http://localhost:3001'}/api/payments/callback/payu`,
+    confirmationUrl: `${publicApiBase()}/api/payments/callback/payu`,
     responseUrl: `${process.env.FRONTEND_URL}/payment/success`,
   })
 
@@ -767,7 +797,7 @@ export async function createKushkiCheckout(gymId: string, planId: string, userId
     description: plan.name,
     redirectURL: `${process.env.FRONTEND_URL}/payment/success`,
     cancelURL: `${process.env.FRONTEND_URL}/payment/cancelled`,
-    callbackURL: `${process.env.BACKEND_URL || 'http://localhost:3001'}/api/payments/callback/kushki`,
+    callbackURL: `${publicApiBase()}/api/payments/callback/kushki`,
     userType: '0',
     paymentDescription: `Membresía ${plan.durationDays} días — ${plan.name}`,
   }
@@ -870,7 +900,7 @@ export async function createOpenPayCheckout(gymId: string, planId: string, userI
     currency: plan.currency.toUpperCase(),
     description: plan.name,
     order_id: orderId,
-    redirect_url: `${process.env.BACKEND_URL || 'http://localhost:3001'}/api/payments/callback/openpay?orderId=${orderId}`,
+    redirect_url: `${publicApiBase()}/api/payments/callback/openpay?orderId=${orderId}`,
     customer: {
       name: user.name,
       email: user.email,
@@ -943,7 +973,7 @@ export async function createMachCheckout(gymId: string, planId: string, userId: 
     description: `${plan.name} — ${plan.durationDays} días`,
     external_id: externalId,
     payer_email: user.email,
-    callback_url: `${process.env.BACKEND_URL || 'http://localhost:3001'}/api/payments/webhook/mach`,
+    callback_url: `${publicApiBase()}/api/payments/webhook/mach`,
     redirect_url: `${process.env.FRONTEND_URL}/payment/success`,
   }
 
