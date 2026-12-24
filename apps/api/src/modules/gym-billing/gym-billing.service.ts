@@ -41,6 +41,25 @@ export function flowSign(params: Record<string, string>, secretKey: string): str
   return crypto.createHmac('sha256', secretKey).update(toSign).digest('hex')
 }
 
+/**
+ * Lee la respuesta de Flow como JSON. Si Flow (o su firewall) devuelve otra cosa, p. ej. una
+ * página HTML "403 Forbidden", deja en el log el estado HTTP y el inicio del cuerpo: es la
+ * evidencia que pide el soporte de Flow. El cuerpo es HTML/JSON público de Flow, sin nuestros
+ * secretos (la firma `s` y el apiKey solo viajan en la petición, no en la respuesta).
+ */
+async function readFlowJson(res: Response, ctx: Record<string, unknown>, label: string): Promise<any> {
+  const raw = await res.text()
+  try {
+    return JSON.parse(raw)
+  } catch (err) {
+    logger.error(
+      { ...ctx, httpStatus: res.status, contentType: res.headers?.get?.('content-type') ?? null, bodyStart: raw.replace(/\s+/g, ' ').slice(0, 300) },
+      `[gym-billing] Flow ${label} devolvió una respuesta que no es JSON`,
+    )
+    throw err
+  }
+}
+
 // Sin 0/O/1/I para que el admin no confunda caracteres al escribir la glosa
 const REF_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 export function generateTransferReference(): string {
@@ -121,6 +140,13 @@ async function createFlowCheckout(
   const email = gym.ownerEmail ?? user?.email
   if (!email) throw new HttpError(422, 'El gimnasio no tiene un email de contacto')
 
+  // Flow rechaza (403 HTML) un urlConfirmation con localhost: sin PUBLIC_API_URL en producción
+  // ni siquiera tiene sentido crear la orden, porque Flow nunca podría confirmarla.
+  if (process.env.NODE_ENV === 'production' && !process.env.PUBLIC_API_URL) {
+    logger.error('[gym-billing] PUBLIC_API_URL no está configurada: no se puede crear la orden Flow')
+    throw new HttpError(503, 'Flow no está disponible por ahora')
+  }
+
   const paymentId = crypto.randomUUID()
   const commerceOrder = `SUB-${paymentId}`
   await prisma.gymSubscriptionPayment.create({
@@ -136,13 +162,13 @@ async function createFlowCheckout(
   const params: Record<string, string> = {
     apiKey: cfg.apiKey,
     commerceOrder,
-    subject: `Suscripción FitApp ${plan.name}`,
+    subject: `Suscripción Tribu-Box ${plan.name}`,
     currency: 'CLP',
     amount: String(plan.priceCLP),
     email,
     paymentMethod: '9',
     urlConfirmation: `${apiBase}/api/gym-billing/flow/confirm`,
-    urlReturn: `${frontend}/dashboard/subscription?payment=${paymentId}`,
+    urlReturn: `${frontend}/dashboard/settings/subscription?payment=${paymentId}`,
   }
   const body = new URLSearchParams({ ...params, s: flowSign(params, cfg.secretKey) })
 
@@ -161,7 +187,7 @@ async function createFlowCheckout(
       body: body.toString(),
       signal: AbortSignal.timeout(FLOW_TIMEOUT_MS),
     })
-    data = await res.json()
+    data = await readFlowJson(res, { paymentId }, 'payment/create')
   } catch (err) {
     logger.error({ err, paymentId }, '[gym-billing] Flow payment/create falló')
     await failPayment('Flow no respondió')
@@ -375,7 +401,7 @@ export async function handleGymFlowConfirm(token: string): Promise<{ ok: true; a
   try {
     const qs = new URLSearchParams({ ...params, s: flowSign(params, cfg.secretKey) })
     const res = await fetch(`${apiUrl}/payment/getStatus?${qs}`, { signal: AbortSignal.timeout(FLOW_TIMEOUT_MS) })
-    data = await res.json()
+    data = await readFlowJson(res, { paymentId: payment.id }, 'getStatus')
   } catch (err) {
     logger.error({ err, paymentId: payment.id }, '[gym-billing] Flow getStatus falló')
     throw new HttpError(502, 'No se pudo consultar a Flow')

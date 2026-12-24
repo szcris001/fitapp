@@ -35,6 +35,9 @@ export default function GymSubscriptionPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [paying, setPaying] = useState(false)
+  // Al volver de Flow (?payment=<id>) la confirmación llega por separado, unos segundos después
+  const [returnedPaymentId, setReturnedPaymentId] = useState<string | null>(null)
+  const [gaveUp, setGaveUp] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -54,6 +57,23 @@ export default function GymSubscriptionPage() {
 
   useEffect(() => { load() }, [load])
 
+  useEffect(() => {
+    setReturnedPaymentId(new URLSearchParams(window.location.search).get('payment'))
+  }, [])
+
+  const returnedStatus = payments.find(p => p.id === returnedPaymentId)?.status
+  const stillPending = !!returnedPaymentId && (returnedStatus === undefined || returnedStatus === 'PENDING')
+  useEffect(() => {
+    if (!stillPending) return
+    let tries = 0
+    const timer = setInterval(() => {
+      tries++
+      load()
+      if (tries >= 15) { clearInterval(timer); setGaveUp(true) }
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [stillPending, load])
+
   if (loading) return <div className="p-8 text-sm opacity-70">Cargando…</div>
 
   const sub = status?.subscription
@@ -71,6 +91,15 @@ export default function GymSubscriptionPage() {
     <div className="max-w-3xl mx-auto p-6 space-y-6">
       <h1 className="text-xl font-bold">Mi suscripción</h1>
       {error && <p style={{ color: '#f87171', fontSize: 14 }}>{error}</p>}
+      {returnedPaymentId && !loading && (
+        returnedStatus === 'PAID'
+          ? <p role="status" style={{ color: '#4ade80', fontSize: 14, fontWeight: 600 }}>¡Pago confirmado! Tu suscripción ya está actualizada.</p>
+        : returnedStatus === 'FAILED' || returnedStatus === 'REFUNDED'
+          ? <p role="status" style={{ color: '#f87171', fontSize: 14, fontWeight: 600 }}>El pago no se completó. Puedes intentarlo de nuevo.</p>
+        : gaveUp
+          ? <p role="status" style={{ color: '#f59e0b', fontSize: 14 }}>Todavía no recibimos la confirmación del pago. Si ya pagaste, se reflejará en unos minutos; recarga la página para verlo.</p>
+          : <p role="status" style={{ color: '#f59e0b', fontSize: 14, fontWeight: 600 }}>Confirmando tu pago…</p>
+      )}
 
       <section style={box}>
         <div className="flex items-start justify-between gap-4 flex-wrap">
