@@ -29,6 +29,9 @@ import {
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_dev_key_cambiar_en_produccion'
 const DAY = 86_400_000
+/** Respuesta de fetch simulada: Flow se lee como texto y se parsea como JSON. */
+const flowRes = (body: unknown, status = 200, contentType = 'application/json') =>
+  ({ status, headers: new Headers({ 'content-type': contentType }), text: async () => typeof body === 'string' ? body : JSON.stringify(body) }) as any
 const SLUG = (s: string) => `qa-gb-${s}`
 const FLOW_KEY = 'FLOWKEY-AAAA1234'
 const FLOW_SECRET = 'FLOWSECRET-BBBB5678'
@@ -372,9 +375,9 @@ describe('POST /gyms/me/subscription/checkout', () => {
   })
 
   it('Flow: crea pago PENDING, firma HMAC, urlConfirmation al endpoint nuevo y devuelve redirect', async () => {
-    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue({
-      json: async () => ({ token: 'TOK-CHK-1', url: 'https://sandbox.flow.cl/app/web/pay.php', flowOrder: 999 }),
-    } as any)
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(
+      flowRes({ token: 'TOK-CHK-1', url: 'https://sandbox.flow.cl/app/web/pay.php', flowOrder: 999 }),
+    )
     const res = await checkout(tok.adminA, { planId: ids.plan, gateway: 'flow', amount: 5 })
     expect(res.statusCode).toBe(200)
     const body = res.json()
@@ -390,6 +393,8 @@ describe('POST /gyms/me/subscription/checkout', () => {
     expect(sent.currency).toBe('CLP')
     expect(sent.email).toBe('owner-a@test.local')
     expect(sent.urlConfirmation).toMatch(/\/api\/gym-billing\/flow\/confirm$/)
+    // la página real es /dashboard/settings/subscription (/dashboard/subscription no existe)
+    expect(sent.urlReturn).toMatch(/\/dashboard\/settings\/subscription\?payment=/)
     expect(sent.commerceOrder).toBe(`SUB-${body.paymentId}`)
 
     const row = await prisma.gymSubscriptionPayment.findUniqueOrThrow({ where: { id: body.paymentId } })
@@ -399,12 +404,39 @@ describe('POST /gyms/me/subscription/checkout', () => {
   })
 
   it('Flow caído/rechaza -> 502 y el pago queda FAILED', async () => {
-    vi.spyOn(global, 'fetch').mockResolvedValue({ json: async () => ({ code: 105, message: 'bad' }) } as any)
+    vi.spyOn(global, 'fetch').mockResolvedValue(flowRes({ code: 105, message: 'bad' }, 401))
     const res = await checkout(tok.adminA, { planId: ids.plan2, gateway: 'flow' })
     expect(res.statusCode).toBe(502)
     expect(res.payload).not.toContain('bad')
     const failed = await prisma.gymSubscriptionPayment.findFirst({ where: { gymId: ids.gymA, planId: ids.plan2, gateway: 'flow' } })
     expect(failed?.status).toBe('FAILED')
+  })
+
+  it('Flow devuelve HTML (p. ej. 403 del firewall) -> 502, FAILED y queda el estado/cuerpo en el log', async () => {
+    const { logger } = await import('../../../lib/logger')
+    const errSpy = vi.spyOn(logger, 'error')
+    vi.spyOn(global, 'fetch').mockResolvedValue(
+      flowRes('<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body><h1>403 Forbidden</h1></body>\r\n</html>', 403, 'text/html'),
+    )
+    const res = await checkout(tok.adminA, { planId: ids.plan2, gateway: 'flow' })
+    expect(res.statusCode).toBe(502)
+    const logged = errSpy.mock.calls.find(c => String(c[1]).includes('no es JSON'))
+    expect(logged).toBeTruthy()
+    expect(logged![0]).toMatchObject({ httpStatus: 403, contentType: 'text/html' })
+    expect((logged![0] as any).bodyStart).toContain('403 Forbidden')
+    expect((logged![0] as any).bodyStart).not.toMatch(/[\r\n]/)
+  })
+
+  it('producción sin PUBLIC_API_URL: no llama a Flow ni crea el pago (Flow rechaza localhost)', async () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    vi.stubEnv('PUBLIC_API_URL', '')
+    const fetchSpy = vi.spyOn(global, 'fetch')
+    const before = await prisma.gymSubscriptionPayment.count({ where: { gymId: ids.gymA, gateway: 'flow' } })
+    const res = await checkout(tok.adminA, { planId: ids.plan2, gateway: 'flow' })
+    vi.unstubAllEnvs()
+    expect(res.statusCode).toBe(503)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(await prisma.gymSubscriptionPayment.count({ where: { gymId: ids.gymA, gateway: 'flow' } })).toBe(before)
   })
 })
 
@@ -421,9 +453,9 @@ describe('POST /gym-billing/flow/confirm', () => {
       payload: token === undefined ? '' : `token=${encodeURIComponent(token)}`,
     })
   const flowStatus = (over: Record<string, unknown> = {}) =>
-    vi.spyOn(global, 'fetch').mockResolvedValue({
-      json: async () => ({ status: 2, commerceOrder: `SUB-${paymentId}`, amount: '30000', currency: 'CLP', flowOrder: 77, ...over }),
-    } as any)
+    vi.spyOn(global, 'fetch').mockResolvedValue(
+      flowRes({ status: 2, commerceOrder: `SUB-${paymentId}`, amount: '30000', currency: 'CLP', flowOrder: 77, ...over }),
+    )
 
   beforeAll(async () => {
     await setBilling(FLOW_ON, BANK)
