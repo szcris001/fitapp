@@ -1068,35 +1068,10 @@ export default function SettingsPage() {
         {/* Pasarelas */}
         <SectionCard
           title="Pasarelas de pago"
-          description="Activa y configura los métodos de pago disponibles para los alumnos en la app">
+          description="Activa y configura los métodos de pago online para los alumnos en la app. La transferencia con comprobante se configura en «Cuenta bancaria».">
           <p style={{ fontSize: 13, color: 'var(--text-3)', marginBottom: 16 }}>
             Las claves secretas se almacenan de forma segura y nunca se exponen al cliente.
           </p>
-
-          {/* Stripe */}
-          <GatewayRow label="Stripe"
-            enabled={gatewaysForm.stripe.enabled}
-            onToggle={() => setGatewaysForm(f => ({ ...f, stripe: { ...f.stripe, enabled: !f.stripe.enabled } }))}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div>
-                <FieldLabel>Publishable Key</FieldLabel>
-                <input type="password" className="input" placeholder="pk_live_..."
-                  value={gatewaysForm.stripe.publishableKey}
-                  onChange={e => setGatewaysForm(f => ({ ...f, stripe: { ...f.stripe, publishableKey: e.target.value } }))} />
-              </div>
-              {([
-                { key: 'secretKey',     label: 'Secret Key',     placeholder: 'sk_live_...' },
-                { key: 'webhookSecret', label: 'Webhook Secret', placeholder: 'whsec_...' },
-              ] as const).map(({ key, label, placeholder }) => (
-                <SecretField key={key} label={label} placeholder={placeholder}
-                  value={(gatewaysForm.stripe as any)[key]}
-                  isCleared={clearedSecrets.has(`stripe.${key}`)}
-                  onChange={v => { unclearSecret('stripe', key); setGatewaysForm(f => ({ ...f, stripe: { ...f.stripe, [key]: v } })) }}
-                  onClear={() => clearSecret('stripe', key)}
-                  onUndoClear={() => unclearSecret('stripe', key)} />
-              ))}
-            </div>
-          </GatewayRow>
 
           {/* Flow */}
           <GatewayRow label="Flow Chile"
@@ -1120,50 +1095,6 @@ export default function SettingsPage() {
                 onChange={e => setGatewaysForm(f => ({ ...f, flow: { ...f.flow, sandbox: e.target.checked } }))} />
               Modo sandbox (pruebas)
             </label>
-          </GatewayRow>
-
-          {/* Khipu */}
-          <GatewayRow label="Khipu"
-            enabled={gatewaysForm.khipu.enabled}
-            onToggle={() => setGatewaysForm(f => ({ ...f, khipu: { ...f.khipu, enabled: !f.khipu.enabled } }))}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div>
-                <FieldLabel>Receiver ID</FieldLabel>
-                <input type="password" className="input" placeholder="ID de cobrador"
-                  value={gatewaysForm.khipu.receiverId}
-                  onChange={e => setGatewaysForm(f => ({ ...f, khipu: { ...f.khipu, receiverId: e.target.value } }))} />
-              </div>
-              <SecretField label="Secret Key" placeholder="Khipu Secret"
-                value={gatewaysForm.khipu.secretKey}
-                isCleared={clearedSecrets.has('khipu.secretKey')}
-                onChange={v => { unclearSecret('khipu', 'secretKey'); setGatewaysForm(f => ({ ...f, khipu: { ...f.khipu, secretKey: v } })) }}
-                onClear={() => clearSecret('khipu', 'secretKey')}
-                onUndoClear={() => unclearSecret('khipu', 'secretKey')} />
-            </div>
-          </GatewayRow>
-
-          {/* Mercado Pago */}
-          <GatewayRow label="Mercado Pago"
-            enabled={gatewaysForm.mercadopago.enabled}
-            onToggle={() => setGatewaysForm(f => ({ ...f, mercadopago: { ...f.mercadopago, enabled: !f.mercadopago.enabled } }))}>
-            <SecretField label="Access Token" placeholder="APP_USR-..."
-              value={gatewaysForm.mercadopago.accessToken}
-              isCleared={clearedSecrets.has('mercadopago.accessToken')}
-              onChange={v => { unclearSecret('mercadopago', 'accessToken'); setGatewaysForm(f => ({ ...f, mercadopago: { ...f.mercadopago, accessToken: v } })) }}
-              onClear={() => clearSecret('mercadopago', 'accessToken')}
-              onUndoClear={() => unclearSecret('mercadopago', 'accessToken')} />
-          </GatewayRow>
-
-          {/* MACH */}
-          <GatewayRow label="MACH Business"
-            enabled={gatewaysForm.mach.enabled}
-            onToggle={() => setGatewaysForm(f => ({ ...f, mach: { ...f.mach, enabled: !f.mach.enabled } }))}>
-            <SecretField label="API Key" placeholder="MACH API Key"
-              value={gatewaysForm.mach.apiKey}
-              isCleared={clearedSecrets.has('mach.apiKey')}
-              onChange={v => { unclearSecret('mach', 'apiKey'); setGatewaysForm(f => ({ ...f, mach: { ...f.mach, apiKey: v } })) }}
-              onClear={() => clearSecret('mach', 'apiKey')}
-              onUndoClear={() => unclearSecret('mach', 'apiKey')} />
           </GatewayRow>
 
           <div style={{ marginTop: 24, display: 'flex', justifyContent: 'flex-end' }}>
