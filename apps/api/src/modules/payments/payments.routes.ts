@@ -18,11 +18,16 @@ import {
   saveFintocLink, getFintocStatus, listBankMovements,
   confirmBankMovement, rejectBankMovement, handleFintocWebhook,
   createFintocPayCheckout, getFintocPayStatus, handleFintocPayWebhook,
-  isValidHmacSha256,
+  isValidHmacSha256, assertReceiptTargets,
   createFintocLinkIntent, exchangeFintocLink, syncFintocMovements,
 } from './payments.service'
 import { z } from 'zod'
+import crypto from 'crypto'
 import { prisma } from '../../lib/prisma'
+import { HttpError } from '../../lib/http-error'
+import { logger } from '../../lib/logger'
+import { detectReceiptExt } from '../../lib/image-sniff'
+import { studentGatewayGuard } from './student-gateways'
 
 const manualPaymentSchema = z.object({
   userId: z.string().uuid(),
@@ -33,6 +38,30 @@ const manualPaymentSchema = z.object({
   receiverRut: z.string().optional(),
   receiverName: z.string().optional(),
 })
+
+/**
+ * Respuesta de error de las rutas de pagos. Solo se muestra el mensaje de errores propios
+ * (HttpError < 500, Error de negocio lanzado por el servicio, errores 4xx de Fastify).
+ * Prisma, TypeError, fetch, etc. se loguean y el cliente recibe un mensaje genérico:
+ * nunca se devuelve err.message crudo de una librería ni cuerpos de pasarela.
+ */
+function sendPaymentError(reply: FastifyReply, err: unknown, fallbackStatus = 400) {
+  const e = err as any
+  if (err instanceof HttpError) {
+    if (err.statusCode < 500) return reply.status(err.statusCode).send({ error: err.message })
+    logger.error({ err }, '[payments] error de pasarela')
+    return reply.status(err.statusCode).send({ error: 'El pago online no está disponible por ahora' })
+  }
+  if (e && typeof e.code === 'string' && e.code.startsWith('FST_') && e.statusCode && e.statusCode < 500) {
+    return reply.status(e.statusCode).send({ error: 'Solicitud inválida' })
+  }
+  if (e && e.constructor === Error) return reply.status(fallbackStatus).send({ error: e.message })
+  logger.error({ err }, '[payments] error inesperado')
+  return reply.status(500).send({ error: 'No se pudo procesar la solicitud' })
+}
+
+// Callbacks/webhooks públicos que quedan activos: tope por IP (como gym-billing)
+const webhookRateLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }
 
 const selfCheckoutSchema = z.object({
   planId: z.string().uuid(),
@@ -63,15 +92,15 @@ export async function paymentRoutes(app: FastifyInstance) {
   )
 
   // Admin: create Stripe checkout for a user
-  app.post('/payments/checkout', { preHandler: requireAdmin }, async (request, reply) => {
+  app.post('/payments/checkout', { onRequest: studentGatewayGuard('stripe'), preHandler: requireAdmin }, async (request, reply) => {
     const user = request.user as any
     const parsed = createCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const session = await createCheckoutSession(user.gymId, parsed.data.planId, parsed.data.userId)
       return reply.send(session)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -92,21 +121,21 @@ export async function paymentRoutes(app: FastifyInstance) {
         parsed.data.receiverName,
       )
       return reply.status(201).send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // Member: initiate their own Stripe checkout
-  app.post('/payments/checkout-self', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout-self', { onRequest: studentGatewayGuard('stripe'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = selfCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const session = await createSelfCheckout(user.userId, parsed.data.planId, parsed.data.autoRenew)
       return reply.send(session)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -119,8 +148,11 @@ export async function paymentRoutes(app: FastifyInstance) {
   // Member: toggle auto-renewal on their active membership
   app.put('/payments/my-memberships/:id/auto-renew', { preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
-    const { id } = request.params as any
-    const { enabled } = request.body as any
+    const parsedParams = z.object({ id: z.string().uuid() }).safeParse(request.params)
+    const parsedBody = z.object({ enabled: z.boolean() }).safeParse(request.body)
+    if (!parsedParams.success || !parsedBody.success) return reply.status(400).send({ error: 'Datos inválidos' })
+    const { id } = parsedParams.data
+    const { enabled } = parsedBody.data
 
     const membership = await prisma.membership.findFirst({
       where: { id, userId: user.userId, status: 'ACTIVE' },
@@ -149,8 +181,8 @@ export async function paymentRoutes(app: FastifyInstance) {
       if (!rawBody) return reply.status(400).send({ error: 'Sin raw body' })
       const result = await handleStripeWebhook(rawBody, signature)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   }
   app.post('/payments/webhook/stripe', stripeWebhook) // rawBody lo guarda el parser JSON de index.ts
@@ -175,7 +207,7 @@ export async function paymentRoutes(app: FastifyInstance) {
   // ─── Mercado Pago ─────────────────────────────────────────────────────────
   const mpCheckoutSchema = z.object({ planId: z.string().uuid(), userId: z.string().uuid().optional() })
 
-  app.post('/payments/checkout/mercadopago', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout/mercadopago', { onRequest: studentGatewayGuard('mercadopago'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = mpCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
@@ -183,13 +215,13 @@ export async function paymentRoutes(app: FastifyInstance) {
       const targetUserId = parsed.data.userId ?? user.userId
       const result = await createMercadoPagoCheckout(user.gymId, parsed.data.planId, targetUserId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // Webhook IPN de Mercado Pago (sin auth)
-  app.post('/payments/webhook/mercadopago', async (request, reply) => {
+  app.post('/payments/webhook/mercadopago', { onRequest: studentGatewayGuard('mercadopago') }, async (request, reply) => {
     const xSignature = request.headers['x-signature'] as string | undefined
     const xRequestId = request.headers['x-request-id'] as string | undefined
     const body = request.body as any
@@ -218,40 +250,40 @@ export async function paymentRoutes(app: FastifyInstance) {
     try {
       const result = await createFlowCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // Callback de Flow (redirect después de pago, sin auth)
-  app.post('/payments/callback/flow', async (request, reply) => {
+  app.post('/payments/callback/flow', webhookRateLimit, async (request, reply) => {
     // gym, plan y usuario salen del checkout guardado (por token), nunca de la request
     const { token } = (request.body ?? {}) as any
     try {
       await handleFlowCallback(token)
       return reply.send({ ok: true })
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // ─── Khipu Chile ──────────────────────────────────────────────────────────
   const khipuCheckoutSchema = z.object({ planId: z.string().uuid() })
 
-  app.post('/payments/checkout/khipu', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout/khipu', { onRequest: studentGatewayGuard('khipu'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = khipuCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const result = await createKhipuCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // IPN de Khipu (sin auth)
-  app.post('/payments/callback/khipu', async (request, reply) => {
+  app.post('/payments/callback/khipu', { onRequest: studentGatewayGuard('khipu') }, async (request, reply) => {
     const xKhipuSignature = request.headers['x-khipu-signature'] as string | undefined
     const rawBody = (request as any).rawBody as Buffer | undefined
     try {
@@ -266,44 +298,44 @@ export async function paymentRoutes(app: FastifyInstance) {
   // ─── PayU LATAM ──────────────────────────────────────────────────────────────
   const payuCheckoutSchema = z.object({ planId: z.string().uuid() })
 
-  app.post('/payments/checkout/payu', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout/payu', { onRequest: studentGatewayGuard('payu'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = payuCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const result = await createPayUCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // Confirmación de PayU (POST desde PayU a nuestro servidor)
-  app.post('/payments/callback/payu', async (request, reply) => {
+  app.post('/payments/callback/payu', { onRequest: studentGatewayGuard('payu') }, async (request, reply) => {
     try {
       await handlePayUCallback(request.body)
       return reply.send({ ok: true })
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // ─── Kushki ──────────────────────────────────────────────────────────────────
   const kushkiCheckoutSchema = z.object({ planId: z.string().uuid() })
 
-  app.post('/payments/checkout/kushki', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout/kushki', { onRequest: studentGatewayGuard('kushki'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = kushkiCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const result = await createKushkiCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
-  app.post('/payments/callback/kushki', async (request, reply) => {
+  app.post('/payments/callback/kushki', { onRequest: studentGatewayGuard('kushki') }, async (request, reply) => {
     const xKushkiToken = request.headers['x-kushki-token'] as string | undefined
     try {
       await handleKushkiCallback(request.body, xKushkiToken)
@@ -317,20 +349,20 @@ export async function paymentRoutes(app: FastifyInstance) {
   // ─── OpenPay ─────────────────────────────────────────────────────────────────
   const openpayCheckoutSchema = z.object({ planId: z.string().uuid() })
 
-  app.post('/payments/checkout/openpay', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout/openpay', { onRequest: studentGatewayGuard('openpay'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = openpayCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const result = await createOpenPayCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // Callback de OpenPay (redirect GET desde el navegador del usuario)
-  app.get('/payments/callback/openpay', async (request, reply) => {
+  app.get('/payments/callback/openpay', { onRequest: studentGatewayGuard('openpay') }, async (request, reply) => {
     try {
       await handleOpenPayCallback(request.query)
       return reply.redirect(`${process.env.FRONTEND_URL}/payment/success`)
@@ -342,20 +374,20 @@ export async function paymentRoutes(app: FastifyInstance) {
   // ─── MACH Business ───────────────────────────────────────────────────────────
   const machCheckoutSchema = z.object({ planId: z.string().uuid() })
 
-  app.post('/payments/checkout/mach', { preHandler: authenticate }, async (request, reply) => {
+  app.post('/payments/checkout/mach', { onRequest: studentGatewayGuard('mach'), preHandler: authenticate }, async (request, reply) => {
     const user = request.user as any
     const parsed = machCheckoutSchema.safeParse(request.body)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       const result = await createMachCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // MACH webhook (POST — MACH confirms payment)
-  app.post('/payments/webhook/mach', async (request, reply) => {
+  app.post('/payments/webhook/mach', { onRequest: studentGatewayGuard('mach') }, async (request, reply) => {
     const authorizationHeader = request.headers['authorization'] as string | undefined
     try {
       const result = await handleMachWebhook(request.body, authorizationHeader)
@@ -367,8 +399,16 @@ export async function paymentRoutes(app: FastifyInstance) {
   })
 
   // ─── Transferencia bancaria — alumno sube comprobante ─────────────────────
-  app.post('/payments/transfer/receipt', { preHandler: authenticate }, async (request, reply) => {
+  const receiptQuerySchema = z.object({ planId: z.string().uuid() })
+  app.post('/payments/transfer/receipt', {
+    preHandler: authenticate,
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
     const user = request.user as any
+    const parsedQuery = receiptQuerySchema.safeParse(request.query)
+    if (!parsedQuery.success) return reply.status(400).send({ error: 'planId inválido' })
+    const planId = parsedQuery.data.planId
+
     let data: any
     try {
       data = await (request as any).file()
@@ -377,29 +417,29 @@ export async function paymentRoutes(app: FastifyInstance) {
     }
     if (!data) return reply.status(400).send({ error: 'No se recibió archivo' })
 
-    const planId = (request.query as any).planId
-    if (!planId) return reply.status(400).send({ error: 'planId requerido' })
-
+    let filepath: string | null = null
     try {
+      // Plan y alumno se comprueban ANTES de escribir nada en disco
+      await assertReceiptTargets(user.gymId, user.userId, planId)
+
+      // El tipo sale de los bytes del archivo (no del mimetype ni del nombre que declara el cliente)
+      const buf: Buffer = await data.toBuffer()
+      const ext = detectReceiptExt(buf)
+      if (!ext) return reply.status(400).send({ error: 'Formato no permitido (JPG, PNG, WEBP o PDF)' })
+
       const uploadsDir = path.join(process.cwd(), 'uploads', 'receipts')
-      if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true })
-      // Extensión según el MIME declarado, nunca según el nombre del cliente
-      const RECEIPT_EXT: Record<string, string> = {
-        'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'application/pdf': '.pdf',
-      }
-      const ext = RECEIPT_EXT[data.mimetype]
-      if (!ext) {
-        data.file.resume()
-        return reply.status(400).send({ error: 'Formato no permitido (JPG, PNG, WEBP o PDF)' })
-      }
-      const filename = `${user.userId}-${Date.now()}${ext}`
-      const filepath = path.join(uploadsDir, filename)
-      await fs.promises.writeFile(filepath, await data.toBuffer())
+      await fs.promises.mkdir(uploadsDir, { recursive: true })
+      const filename = `${user.userId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`
+      filepath = path.join(uploadsDir, filename)
+      await fs.promises.writeFile(filepath, buf)
       const receiptUrl = `/uploads/receipts/${filename}`
       const membership = await submitTransferReceipt(user.gymId, user.userId, planId, receiptUrl)
       return reply.status(201).send(membership)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      // Sin archivos huérfanos si la membresía no se pudo crear (p. ej. ya hay una pendiente)
+      if (filepath) await fs.promises.unlink(filepath).catch(() => {})
+      try { data.file.resume() } catch { /* stream ya consumido */ }
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -417,8 +457,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       return reply.send(await confirmTransfer(admin.gymId, membershipId, parsed.data.notes ?? undefined))
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -430,8 +470,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
       return reply.send(await rejectTransfer(admin.gymId, membershipId, parsed.data.reason ?? undefined))
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -459,8 +499,8 @@ export async function paymentRoutes(app: FastifyInstance) {
         holderRut: parsed.data.holderRut,
       })
       return reply.status(201).send(link)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -469,8 +509,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     const admin = request.user as any
     try {
       return reply.send(await getFintocStatus(admin.gymId))
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -503,8 +543,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     try {
       const result = await listBankMovements(admin.gymId, parsed.data)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -517,8 +557,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     try {
       const result = await confirmBankMovement(admin.gymId, movementId, membershipId, admin.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -530,8 +570,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     try {
       const result = await rejectBankMovement(admin.gymId, movementId, admin.userId, reason)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -548,8 +588,8 @@ export async function paymentRoutes(app: FastifyInstance) {
     try {
       const result = await createFintocPayCheckout(user.gymId, parsed.data.planId, user.userId)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
@@ -559,35 +599,49 @@ export async function paymentRoutes(app: FastifyInstance) {
     const parsed = fintocPayStatusParamsSchema.safeParse(request.params)
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.flatten() })
     try {
-      const result = await getFintocPayStatus(parsed.data.paymentIntentId, user.userId)
+      const result = await getFintocPayStatus(parsed.data.paymentIntentId, user.userId, user.gymId)
       if (!result) return reply.status(404).send({ error: 'Payment intent no encontrado' })
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
   // POST /payments/webhook/fintoc-pay — webhook de Fintoc Pay by Bank (sin auth)
-  app.post('/payments/webhook/fintoc-pay', async (request, reply) => {
+  app.post('/payments/webhook/fintoc-pay', webhookRateLimit, async (request, reply) => {
     const fintocSignature = request.headers['fintoc-signature'] as string | undefined
     const rawBody = (request as any).rawBody as Buffer | undefined
     try {
       const result = await handleFintocPayWebhook(request.body, rawBody ?? Buffer.from(JSON.stringify(request.body)), fintocSignature)
       return reply.send(result)
-    } catch (err: any) {
-      const status = err.message?.includes('Firma inválida') || err.message?.includes('firma') ? 401 : 400
-      return reply.status(status).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 
+  // Movimientos del webhook de conciliación: solo abonos válidos (monto entero > 0, fecha real)
+  const fintocWebhookMovementsSchema = z.array(z.object({
+    id: z.string().min(1).max(200),
+    amount: z.number().int().positive(),
+    currency: z.string().min(3).max(3).optional(),
+    post_date: z.string().refine(v => !Number.isNaN(new Date(v).getTime()), 'fecha inválida'),
+    description: z.string().max(500).optional(),
+    sender_rut: z.string().max(20).optional(),
+    sender_name: z.string().max(200).optional(),
+    reference_code: z.string().max(200).optional(),
+  })).max(500)
+
   // POST /payments/webhook/fintoc — webhook sin auth JWT, valida HMAC-SHA256
-  app.post('/payments/webhook/fintoc', async (request, reply) => {
+  app.post('/payments/webhook/fintoc', webhookRateLimit, async (request, reply) => {
     const signature = request.headers['fintoc-signature'] as string | undefined
     const body = request.body as any
 
     // La gymId viene en el payload del webhook (Fintoc la incluye en metadata)
-    const gymId: string | undefined = body?.gymId ?? body?.metadata?.gymId
-    if (!gymId) return reply.status(400).send({ error: 'gymId requerido en payload' })
+    const rawGymId = body?.gymId ?? body?.metadata?.gymId
+    if (typeof rawGymId !== 'string' || !z.string().uuid().safeParse(rawGymId).success) {
+      return reply.status(400).send({ error: 'gymId requerido en payload' })
+    }
+    const gymId: string = rawGymId
 
     // Firma obligatoria con el webhookSecret del gym: el gymId viene del body, así que
     // solo es confiable si el payload está firmado con el secret de ESE gym
@@ -603,12 +657,14 @@ export async function paymentRoutes(app: FastifyInstance) {
       return reply.status(401).send({ error: 'Firma Fintoc inválida' })
     }
 
+    const parsedMovements = fintocWebhookMovementsSchema.safeParse(body?.movements ?? [])
+    if (!parsedMovements.success) return reply.status(400).send({ error: 'Movimientos inválidos' })
+
     try {
-      const movements = body?.movements ?? []
-      const result = await handleFintocWebhook(gymId, movements)
+      const result = await handleFintocWebhook(gymId, parsedMovements.data)
       return reply.send(result)
-    } catch (err: any) {
-      return reply.status(400).send({ error: err.message })
+    } catch (err) {
+      return sendPaymentError(reply, err)
     }
   })
 }

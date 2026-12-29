@@ -9,6 +9,7 @@ import { toMajorUnits } from '../../lib/money'
 import { HttpError } from '../../lib/http-error'
 import { logger } from '../../lib/logger'
 import { activateGymSubscriptionInTx } from '../gym-billing/activation.service'
+import { isStudentGatewayEnabled, filterStudentGateways } from './student-gateways'
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
   apiVersion: '2026-02-25.clover',
@@ -17,6 +18,21 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 const GATEWAY_UNAVAILABLE_MSG = 'El pago online no está disponible por ahora'
+
+/** Timeout de las llamadas salientes a pasarelas: una pasarela colgada no debe colgar la API */
+const GATEWAY_TIMEOUT_MS = 15_000
+const gatewaySignal = () => AbortSignal.timeout(GATEWAY_TIMEOUT_MS)
+
+/** URL pública del front (sin barra final). Sin FRONTEND_URL: en producción es un error de config; en dev/test localhost. */
+function frontendBase(): string {
+  const raw = process.env.FRONTEND_URL
+  if (raw) return raw.replace(/\/+$/, '')
+  if (process.env.NODE_ENV === 'production') {
+    logger.error('[payments] FRONTEND_URL no está definida: no se puede armar la URL de retorno del pago')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
+  return 'http://localhost:3000'
+}
 
 /**
  * Base pública de la API para callbacks/webhooks de las pasarelas (sin barra final).
@@ -81,12 +97,16 @@ async function activateMembership(userId: string, planId: string, paymentMethod:
 export async function getEnabledGateways(gymId: string): Promise<string[]> {
   const gym = await getGym(gymId)
   const gateways = (gym.paymentGateways as Record<string, any>) || {}
-  return Object.entries(gateways)
-    .filter(([, cfg]) => cfg?.enabled)
-    .map(([id]) => id)
+  // Solo las pasarelas visibles para alumnos (lista central); las demás quedan ocultas
+  // aunque el gym las tenga configuradas
+  return filterStudentGateways(
+    Object.entries(gateways).filter(([, cfg]) => cfg?.enabled).map(([id]) => id),
+  )
 }
 
 function gatewayConfig(gym: any, gateway: string) {
+  // Fail-closed: una pasarela fuera de la lista permitida no se usa aunque el gym la tenga habilitada
+  if (!isStudentGatewayEnabled(gateway)) throw new Error('Pasarela no disponible')
   const gateways = (gym.paymentGateways as Record<string, any>) || {}
   const cfg = gateways[gateway]
   if (!cfg?.enabled) throw new Error(`Pasarela ${gateway} no configurada o deshabilitada`)
@@ -169,6 +189,7 @@ async function completeCheckout(checkout: Checkout, paymentMethod: CheckoutGatew
 // ─── Stripe ──────────────────────────────────────────────────────────────────
 
 export async function createCheckoutSession(gymId: string, planId: string, userId: string) {
+  if (!isStudentGatewayEnabled('stripe')) throw new Error('Pasarela no disponible')
   const plan = await getPlan(planId, gymId)
   const user = await getUser(userId, gymId)
 
@@ -192,6 +213,7 @@ export async function createCheckoutSession(gymId: string, planId: string, userI
 }
 
 export async function createSelfCheckout(userId: string, planId: string, autoRenew = false) {
+  if (!isStudentGatewayEnabled('stripe')) throw new Error('Pasarela no disponible')
   const user = await prisma.user.findUnique({ where: { id: userId } })
   if (!user || !user.gymId) throw new Error('Usuario no encontrado')
 
@@ -253,7 +275,10 @@ export async function handleStripeWebhook(payload: Buffer, signature: string) {
       return { received: true, type: 'gym_subscription', gymId }
     }
 
-    // Pago de membresía de alumno (miembro paga al gym)
+    // Pago de membresía de alumno (miembro paga al gym). Stripe está oculto para alumnos:
+    // no se activa ninguna membresía por esta vía (el webhook sigue sirviendo a la
+    // suscripción de plataforma de arriba).
+    if (!isStudentGatewayEnabled('stripe')) return { received: true }
     if (!gymId || !planId || !userId) return { received: true }
 
     const plan = await prisma.plan.findUnique({ where: { id: planId } })
@@ -439,6 +464,7 @@ export async function handleMercadoPagoWebhook(
   xRequestId?: string,
   query?: any,
 ) {
+  if (!isStudentGatewayEnabled('mercadopago')) return { received: true }
   // MP sends two formats:
   // New (Notifications API): { action: "payment.updated", data: { id: "123" } }
   // Old (IPN): query params topic=payment&id=<paymentId> or topic=merchant_order&id=<orderId>
@@ -575,7 +601,7 @@ export async function createFlowCheckout(gymId: string, planId: string, userId: 
     email: user.email,
     paymentMethod: '9', // all methods
     urlConfirmation: `${confirmationBase}/api/payments/callback/flow`,
-    urlReturn: `${process.env.FRONTEND_URL}/payment/success`,
+    urlReturn: `${frontendBase()}/payment/success`,
   }
   params.s = flowSign(params, cfg.secretKey)
 
@@ -584,6 +610,7 @@ export async function createFlowCheckout(gymId: string, planId: string, userId: 
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: form.toString(),
+    signal: gatewaySignal(),
   })
 
   const raw = await res.text()
@@ -601,7 +628,14 @@ export async function createFlowCheckout(gymId: string, planId: string, userId: 
     logger.error({ gymId, httpStatus: res.status, flowCode: data?.code, flowMessage: data?.message }, '[payments] Flow payment/create respondió error')
     throw new Error(GATEWAY_UNAVAILABLE_MSG)
   }
-  if (data.code && data.code !== 0) throw new Error(`Flow: ${data.message}`)
+  if (data.code && data.code !== 0) {
+    logger.error({ gymId, flowCode: data.code, flowMessage: data.message }, '[payments] Flow payment/create rechazó la orden')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
+  if (typeof data.token !== 'string' || !data.token) {
+    logger.error({ gymId }, '[payments] Flow payment/create no devolvió token')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
 
   await recordCheckout('flow', data.token, gymId, userId, plan)
 
@@ -620,8 +654,11 @@ export async function handleFlowCallback(token: unknown) {
   const params: Record<string, string> = { apiKey: cfg.apiKey, token: token as string }
   params.s = flowSign(params, cfg.secretKey)
 
-  const res = await fetch(`${baseUrl}/payment/getStatus?${new URLSearchParams(params)}`)
-  if (!res.ok) throw new Error(`Flow getStatus error`)
+  const res = await fetch(`${baseUrl}/payment/getStatus?${new URLSearchParams(params)}`, { signal: gatewaySignal() })
+  if (!res.ok) {
+    logger.error({ gymId: checkout.gymId, httpStatus: res.status }, '[payments] Flow getStatus respondió error')
+    throw new Error('No se pudo verificar el pago con Flow')
+  }
 
   const payment = await res.json() as any
   if (payment.status !== 2) throw new Error(`Pago Flow no aprobado (status: ${payment.status})`)
@@ -860,10 +897,12 @@ export function validateKushkiToken(
 }
 
 export async function handleKushkiCallback(body: any, xKushkiToken?: string) {
+  if (!isStudentGatewayEnabled('kushki')) throw new Error('Pasarela no disponible')
   const { ticketNumber, transactionStatus } = body ?? {}
   const checkout = await findCheckout('kushki', ticketNumber)
 
   const gym = await getGym(checkout.gymId)
+  if (!isStudentGatewayEnabled('kushki')) throw new Error('Pasarela no disponible')
   const cfg = (gym.paymentGateways as any)?.kushki
   if (!cfg?.enabled) throw new Error('Pasarela Kushki no habilitada para este gimnasio')
   // Sin privateMerchantId no hay con qué validar el token: se rechaza (fail-closed)
@@ -1028,6 +1067,7 @@ export function validateMachWebhookToken(
 }
 
 export async function handleMachWebhook(body: any, authorizationHeader?: string) {
+  if (!isStudentGatewayEnabled('mach')) return { received: true }
   // MACH notifies with { status, external_id, payment_id, amount }
   const { status, external_id, payment_id, amount } = body
 
@@ -1189,6 +1229,16 @@ export async function getRevenueStats(gymId: string) {
 }
 
 // ─── Transferencia bancaria — flujo alumno/admin ───────────────────────────
+
+/** Verifica plan y alumno del gym ANTES de guardar el comprobante (sin archivos huérfanos) */
+export async function assertReceiptTargets(gymId: string, userId: string, planId: string) {
+  const [plan, user] = await Promise.all([
+    prisma.plan.findFirst({ where: { id: planId, gymId }, select: { id: true } }),
+    prisma.user.findFirst({ where: { id: userId, gymId }, select: { id: true } }),
+  ])
+  if (!plan) throw new HttpError(404, 'Plan no encontrado')
+  if (!user) throw new HttpError(404, 'Usuario no encontrado')
+}
 
 export async function submitTransferReceipt(gymId: string, userId: string, planId: string, receiptUrl: string) {
   const plan = await prisma.plan.findFirst({ where: { id: planId, gymId } })
@@ -1481,8 +1531,12 @@ async function fintocRequest(secretKey: string, path: string, init: RequestInit 
   const res = await fetch(`${FINTOC_API}${path}`, {
     ...init,
     headers: { Authorization: secretKey, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+    signal: gatewaySignal(),
   })
-  if (!res.ok) throw new HttpError(502, `Fintoc respondió ${res.status}`)
+  if (!res.ok) {
+    logger.error({ path: path.split('?')[0], httpStatus: res.status }, '[payments] Fintoc respondió error')
+    throw new HttpError(502, 'Fintoc no respondió correctamente')
+  }
   return res.json()
 }
 
@@ -1583,7 +1637,7 @@ export async function importFintocMovements(
   // Una query para detectar existentes + un createMany (antes: 2 queries por movimiento).
   // Un id repetido dentro del mismo lote cuenta como skipped, igual que antes.
   const existing = await prisma.bankMovement.findMany({
-    where: { fintocMovementId: { in: rawMovements.map(m => m.id) } },
+    where: { gymId, fintocMovementId: { in: rawMovements.map(m => m.id) } },
     select: { fintocMovementId: true },
   })
   const seen = new Set(existing.map(m => m.fintocMovementId))
@@ -1668,6 +1722,7 @@ export async function runMatcher(
       where: {
         transferStatus: 'PENDING_REVIEW',
         pricePaid: movement.amount,
+        currency: movement.currency,
         user: { gymId },
       },
       include: { user: { select: { id: true, rut: true } } },
@@ -1682,8 +1737,13 @@ export async function runMatcher(
         c => c.user.rut && normalizeRut(c.user.rut) === normalizeRut(movement.senderRut!),
       )
       if (rutMatch) {
-        // Confirmar automáticamente
-        await confirmTransfer(gymId, rutMatch.id)
+        // Confirmar automáticamente (si ya fue procesada por otro camino, se sigue con el resto)
+        try {
+          await confirmTransfer(gymId, rutMatch.id)
+        } catch (err) {
+          logger.warn({ err, gymId, membershipId: rutMatch.id }, '[payments] Matcher: no se pudo auto-confirmar la transferencia')
+          continue
+        }
         await prisma.bankMovement.update({
           where: { id: movement.id },
           data: {
@@ -1831,8 +1891,16 @@ export async function rejectBankMovement(
 // ─── Fintoc Payments (Pay by Bank) ───────────────────────────────────────────
 
 export async function createFintocPayCheckout(gymId: string, planId: string, userId: string) {
-  const [gym, plan] = await Promise.all([getGym(gymId), getPlan(planId, gymId)])
+  const [gym, plan, user] = await Promise.all([getGym(gymId), getPlan(planId, gymId), getUser(userId, gymId)])
   const cfg = gatewayConfig(gym, 'fintocPayments')
+  if (!cfg.secretKey) throw new Error(GATEWAY_UNAVAILABLE_MSG)
+
+  // El cobro es por el precio del plan en SU moneda: antes se enviaba priceCents con la
+  // moneda de la config del gym (un plan en USD podía cobrarse como CLP)
+  const currency = plan.currency.toUpperCase()
+  if (cfg.currency && String(cfg.currency).toUpperCase() !== currency) {
+    throw new Error('La moneda del plan no coincide con la de la pasarela')
+  }
 
   const res = await fetch('https://api.fintoc.com/v1/payment_intents', {
     method: 'POST',
@@ -1842,17 +1910,23 @@ export async function createFintocPayCheckout(gymId: string, planId: string, use
     },
     body: JSON.stringify({
       amount: plan.priceCents,
-      currency: cfg.currency ?? 'CLP',
-      metadata: { gymId, planId, userId },
+      currency,
+      metadata: { gymId, planId, userId: user.id },
     }),
+    signal: gatewaySignal(),
   })
 
   if (!res.ok) {
-    const err = await res.text()
-    throw new Error(`Fintoc Pay error: ${err}`)
+    // El cuerpo de Fintoc no se devuelve al alumno (puede traer detalles internos)
+    logger.error({ gymId, httpStatus: res.status, bodyStart: (await res.text().catch(() => '')).slice(0, 300) }, '[payments] Fintoc Pay payment_intents respondió error')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
   }
 
   const data = await res.json() as any
+  if (typeof data?.id !== 'string' || typeof data?.widget_url !== 'string') {
+    logger.error({ gymId }, '[payments] Fintoc Pay devolvió una respuesta sin id/widget_url')
+    throw new Error(GATEWAY_UNAVAILABLE_MSG)
+  }
 
   await prisma.fintocPaymentIntent.create({
     data: {
@@ -1870,11 +1944,11 @@ export async function createFintocPayCheckout(gymId: string, planId: string, use
   return { widgetUrl: data.widget_url, paymentIntentId: data.id }
 }
 
-export async function getFintocPayStatus(paymentIntentId: string, userId: string) {
-  const record = await prisma.fintocPaymentIntent.findUnique({
-    where: { fintocIntentId: paymentIntentId },
+export async function getFintocPayStatus(paymentIntentId: string, userId: string, gymId: string) {
+  const record = await prisma.fintocPaymentIntent.findFirst({
+    where: { fintocIntentId: paymentIntentId, gymId, userId },
   })
-  if (!record || record.userId !== userId) return null
+  if (!record) return null
   return { status: record.status, membershipId: record.membershipId }
 }
 
@@ -1886,51 +1960,82 @@ export function isValidHmacSha256(body: string, secret: string, signature: strin
 }
 
 export async function handleFintocPayWebhook(body: any, rawBody: Buffer | string, fintocSignatureHeader: string | undefined) {
-  const gymId: string | undefined = body?.data?.metadata?.gymId
-  if (!gymId) throw new Error('gymId no encontrado en metadata del webhook')
+  const gymId: unknown = body?.data?.metadata?.gymId
+  if (typeof gymId !== 'string' || !gymId) throw new HttpError(400, 'gymId no encontrado en metadata del webhook')
 
-  const gym = await getGym(gymId)
-  const cfg = (gym.paymentGateways as any)?.fintocPayments
-  if (!cfg?.webhookSecret) throw new Error('webhookSecret de Fintoc Payments no configurado')
+  // Gym inexistente, sin secret o firma mala responden igual (401): no revela qué gyms existen
+  const gym = await prisma.gym.findUnique({ where: { id: gymId }, select: { paymentGateways: true } }).catch(() => null)
+  const cfg = (gym?.paymentGateways as any)?.fintocPayments
+  if (!cfg?.webhookSecret) throw new HttpError(401, 'Firma inválida')
 
-  // Validar firma HMAC-SHA256 igual que validateKhipuSignature
-  if (!fintocSignatureHeader) throw new Error('Firma inválida')
+  // Validar firma HMAC-SHA256 con el secret de ESE gym (el gymId viene del body)
+  if (!fintocSignatureHeader) throw new HttpError(401, 'Firma inválida')
   const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString() : rawBody
-  if (!isValidHmacSha256(bodyStr, cfg.webhookSecret, fintocSignatureHeader)) throw new Error('Firma inválida')
+  if (!isValidHmacSha256(bodyStr, cfg.webhookSecret, fintocSignatureHeader)) throw new HttpError(401, 'Firma inválida')
+
+  const fintocIntentId: unknown = body?.data?.id
+  if (typeof fintocIntentId !== 'string' || !fintocIntentId) return { received: true }
 
   if (body.type === 'payment_intent.succeeded') {
-    const fintocIntentId: string = body.data.id
-    const intent = await prisma.fintocPaymentIntent.findUnique({
-      where: { fintocIntentId },
-    })
+    const intent = await prisma.fintocPaymentIntent.findUnique({ where: { fintocIntentId } })
     if (!intent) return { received: true }
+
+    // Aislamiento multi-tenant: el gym firmante solo puede mover SUS intenciones. Un
+    // webhook firmado con el secret del gym A que nombra una intención del gym B no activa nada.
+    if (intent.gymId !== gymId) {
+      logger.warn({ gymId, intentGymId: intent.gymId }, '[payments] Fintoc Pay: webhook de un gym para una intención de otro gym, ignorado')
+      return { received: true }
+    }
 
     // Idempotencia
     if (intent.status === 'SUCCEEDED') return { received: true }
 
-    const membership = await activateMembership(intent.userId, intent.planId, 'fintoc_pay', {
-      paymentNotes: `fintoc_pay:${fintocIntentId}`,
-    })
-
-    await prisma.fintocPaymentIntent.update({
-      where: { fintocIntentId },
-      data: { status: 'SUCCEEDED', membershipId: membership.id },
-    })
-
-    const user = await prisma.user.findUnique({ where: { id: intent.userId } })
-    const plan = await prisma.plan.findUnique({ where: { id: intent.planId } })
-    if (user && plan) {
-      sendPaymentConfirmation(gymId, {
-        memberName: user.name, memberEmail: user.email, planName: plan.name,
-        amount: plan.priceCents, currency: plan.currency, paymentMethod: 'fintoc_pay', endsAt: membership.endsAt,
-      }).catch(err => logger.error({ err }, '[Email] Fintoc Pay'))
+    // El monto/moneda pagados deben coincidir con lo que se cobró al crear la intención
+    // (fail-closed: sin monto en el evento no se activa)
+    const paidAmount = body.data.amount
+    const paidCurrency = body.data.currency
+    const plan = await prisma.plan.findFirst({ where: { id: intent.planId, gymId } })
+    const user = await prisma.user.findFirst({ where: { id: intent.userId, gymId } })
+    if (!plan || !user) return { received: true }
+    if (paidAmount !== intent.amountCents
+      || (paidCurrency !== undefined && String(paidCurrency).toUpperCase() !== plan.currency.toUpperCase())) {
+      logger.error({ gymId, intentId: intent.id, expected: intent.amountCents }, '[payments] Fintoc Pay: monto/moneda del evento no coincide con la intención, no se activa')
+      return { received: true }
     }
+
+    // Reclamo atómico PENDING -> SUCCEEDED: dos webhooks simultáneos no activan dos veces
+    const claimed = await prisma.fintocPaymentIntent.updateMany({
+      where: { id: intent.id, gymId, status: 'PENDING' },
+      data: { status: 'SUCCEEDED' },
+    })
+    if (claimed.count !== 1) return { received: true }
+
+    let membership
+    try {
+      membership = await activateMembership(intent.userId, intent.planId, 'fintoc_pay', {
+        paymentNotes: `fintoc_pay:${fintocIntentId}`,
+      })
+    } catch (err) {
+      // Se libera el reclamo para que el reintento de Fintoc pueda activar
+      await prisma.fintocPaymentIntent.updateMany({ where: { id: intent.id, gymId, status: 'SUCCEEDED', membershipId: null }, data: { status: 'PENDING' } })
+      throw err
+    }
+
+    await prisma.fintocPaymentIntent.updateMany({
+      where: { id: intent.id, gymId },
+      data: { membershipId: membership.id },
+    })
+
+    sendPaymentConfirmation(gymId, {
+      memberName: user.name, memberEmail: user.email, planName: plan.name,
+      amount: plan.priceCents, currency: plan.currency, paymentMethod: 'fintoc_pay', endsAt: membership.endsAt,
+    }).catch(err => logger.error({ err }, '[Email] Fintoc Pay'))
   }
 
   if (body.type === 'payment_intent.failed') {
-    const fintocIntentId: string = body.data.id
+    // Solo una intención PENDING del propio gym; una ya SUCCEEDED no se degrada
     await prisma.fintocPaymentIntent.updateMany({
-      where: { fintocIntentId },
+      where: { fintocIntentId, gymId, status: 'PENDING' },
       data: { status: 'FAILED' },
     })
   }

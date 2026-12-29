@@ -17,7 +17,7 @@ import { Prisma } from '../../generated/prisma'
 import { HttpError } from '../../lib/http-error'
 import { logger } from '../../lib/logger'
 import { safeResolvePath } from '../../lib/safe-path'
-import { detectImageExt } from '../../lib/image-sniff'
+import { detectReceiptExt } from '../../lib/image-sniff'
 import { createGymSubscriptionCheckout } from '../payments/payments.service'
 import {
   getBillingGatewayConfig, listEnabledBillingGateways, type BillingGatewayName, type TransferConfig,
@@ -241,13 +241,6 @@ async function createTransferCheckout(gymId: string, plan: { id: string; priceCL
 }
 
 // ─── Comprobante de transferencia ────────────────────────────────────────────
-
-function detectReceiptExt(buf: Buffer): string | null {
-  const img = detectImageExt(buf)
-  if (img) return img
-  if (buf.length >= 5 && buf.toString('ascii', 0, 5) === '%PDF-') return '.pdf'
-  return null
-}
 
 export async function saveTransferReceipt(gymId: string, paymentId: string, buf: Buffer) {
   // findFirst con gymId: un pago de otro gym responde igual que uno inexistente (404)

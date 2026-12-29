@@ -65,6 +65,17 @@ import {
 } from '../payments.service'
 import { paymentRoutes } from '../payments.routes'
 
+// Las pasarelas ocultas (Stripe, MP, Khipu, PayU, Kushki, OpenPay, MACH) se prueban con la lista
+// permitida abierta para seguir cubriendo su código dormido. Que estén OCULTAS en producción
+// (404, no activan nada) lo prueban hidden-gateways.integration.test.ts.
+vi.mock('../student-gateways', () => ({
+  STUDENT_GATEWAYS: [],
+  isStudentGatewayEnabled: () => true,
+  filterStudentGateways: (g: string[]) => g,
+  studentGatewayGuard: () => async () => {},
+}))
+
+
 // ─── Helpers compartidos ──────────────────────────────────────────────────────
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_dev_key_cambiar_en_produccion'

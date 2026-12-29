@@ -330,7 +330,9 @@ describe('Fintoc Pay: POST /api/payments/checkout/fintoc-pay', () => {
     })
 
     expect(res.statusCode).toBe(400)
-    expect(res.json().error).toMatch(/fintoc pay error/i)
+    // El cuerpo/estado de Fintoc no se filtra al alumno
+    expect(res.json().error).toMatch(/no está disponible/i)
+    expect(res.body).not.toMatch(/Internal Server Error/)
   })
 
   it('exito: plan valido, gym con fintocPayments habilitado → 200 con widgetUrl y paymentIntentId + FintocPaymentIntent en DB', async () => {
@@ -511,6 +513,8 @@ describe('Fintoc Pay: POST /api/payments/webhook/fintoc-pay — HMAC, idempotenc
       type: 'payment_intent.succeeded',
       data: {
         id: fintocIntentId,
+        amount: 30000,
+        currency: 'CLP',
         metadata: {
           gymId: gymAId,
           planId: planAId,

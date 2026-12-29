@@ -50,6 +50,15 @@ import { handleStripeWebhook } from '../../payments/payments.service'
 // Mockeamos Stripe para que constructEvent devuelva un evento fabricado
 // con los datos de nuestros fixtures (gymId, planId, userId reales).
 
+// Stripe está oculto para alumnos en producción; este test cubre el cálculo de períodos de
+// activateMembership usando el camino dormido del webhook, así que abre la lista permitida.
+vi.mock('../../payments/student-gateways', () => ({
+  STUDENT_GATEWAYS: [],
+  isStudentGatewayEnabled: () => true,
+  filterStudentGateways: (g: string[]) => g,
+  studentGatewayGuard: () => async () => {},
+}))
+
 vi.mock('stripe', () => {
   const mockConstructEvent = vi.fn()
   const mockPaymentIntentsRetrieve = vi.fn()
