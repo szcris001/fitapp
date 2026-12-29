@@ -9,3 +9,11 @@ export function detectImageExt(buf: Buffer): string | null {
   if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return '.webp'
   return null
 }
+
+// Comprobantes de pago: imagen soportada o PDF, detectado por contenido (magic bytes)
+export function detectReceiptExt(buf: Buffer): string | null {
+  const img = detectImageExt(buf)
+  if (img) return img
+  if (buf.length >= 5 && buf.toString('ascii', 0, 5) === '%PDF-') return '.pdf'
+  return null
+}

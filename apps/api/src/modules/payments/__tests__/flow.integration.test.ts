@@ -321,7 +321,8 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
     expect(res.statusCode).toBe(400)
     const body = res.json()
     const errorMsg = typeof body.error === 'string' ? body.error : JSON.stringify(body.error)
-    expect(errorMsg).toMatch(/flow/i)
+    // El mensaje crudo de Flow no se devuelve al alumno
+    expect(errorMsg).toMatch(/no está disponible/i)
   })
 
   it('exito completo → 200 con { url, token, commerceOrder }', async () => {
@@ -349,6 +350,28 @@ describe('Flow: POST /api/payments/checkout/flow', () => {
     expect(body.token).toBe(flowToken)
     expect(body.commerceOrder).toBeDefined()
     expect(typeof body.commerceOrder).toBe('string')
+  })
+
+  it('urlReturn nunca es "undefined/payment/success" (sin FRONTEND_URL) y el fetch lleva timeout', async () => {
+    const prev = process.env.FRONTEND_URL
+    delete process.env.FRONTEND_URL
+    const spy = vi.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      text: async () => JSON.stringify({ token: `tok_urlreturn_${Date.now()}`, url: 'x', flowOrder: 1 }),
+    } as Response)
+    try {
+      const res = await app.inject({
+        method: 'POST', url: '/api/payments/checkout/flow',
+        headers: { authorization: `Bearer ${memberAToken}` }, payload: { planId: planAId },
+      })
+      expect(res.statusCode).toBe(200)
+      const init = spy.mock.calls[0][1] as RequestInit
+      const sent = new URLSearchParams(String(init.body))
+      expect(sent.get('urlReturn')).toBe('http://localhost:3000/payment/success')
+      expect(init.signal).toBeInstanceOf(AbortSignal)
+    } finally {
+      if (prev !== undefined) process.env.FRONTEND_URL = prev
+    }
   })
 
   // Flow exige commerceOrder único por comercio. Antes del fix, Date.now() solo
@@ -561,7 +584,7 @@ describe('Flow: POST /api/payments/callback/flow', () => {
 
     expect(res.statusCode).toBe(400)
     const body = res.json()
-    expect(body.error).toMatch(/flow getStatus error/i)
+    expect(body.error).toMatch(/no se pudo verificar el pago/i)
   })
 
   it('Flow getStatus devuelve status !== 2 (rechazado, status 3) → 400 con mensaje de rechazo', async () => {

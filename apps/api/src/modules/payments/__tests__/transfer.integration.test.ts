@@ -27,6 +27,8 @@
  *   - Borra usuarios y gyms en orden correcto por FK
  */
 
+import fs from 'fs'
+import path from 'path'
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import Fastify, { FastifyInstance } from 'fastify'
 import jwt from '@fastify/jwt'
@@ -100,6 +102,12 @@ function signToken(app: FastifyInstance, payload: object): string {
 }
 
 // ─── Helper: construir un body multipart mínimo con un "archivo" ─────────────
+
+// Bytes mínimos con firma real de JPEG (el servidor valida el tipo por contenido)
+const JPEG_BYTES = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('fake-jpeg-body')])
+const RECEIPTS_DIR = path.join(process.cwd(), 'uploads', 'receipts')
+const receiptFilesOf = (userId: string) =>
+  fs.existsSync(RECEIPTS_DIR) ? fs.readdirSync(RECEIPTS_DIR).filter(f => f.startsWith(userId)) : []
 
 function buildMultipartBody(boundary: string, filename: string, fileContent: Buffer, contentType = 'image/jpeg'): Buffer {
   const header = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`
@@ -274,7 +282,8 @@ describe('Transfer: POST /api/payments/transfer/receipt (multipart upload)', () 
     expect(res.json().error).toMatch(/planId/i)
   })
 
-  it('con planId de otro gym → 400 (plan no encontrado)', async () => {
+  it('con planId inexistente en este gym → 404 (plan no encontrado)', async () => {
+    for (const f of receiptFilesOf(memberAId)) fs.unlinkSync(path.join(RECEIPTS_DIR, f))
     // planId pertenece a gymA, pero llamamos como si fuera planId de gymB
     // submitTransferReceipt verifica { id: planId, gymId: user.gymId }
     // El token de memberA tiene gymId = gymAId, pero simulamos con planId inexistente en gymB
@@ -292,8 +301,60 @@ describe('Transfer: POST /api/payments/transfer/receipt (multipart upload)', () 
       payload: body,
     })
 
-    expect(res.statusCode).toBe(400)
+    expect(res.statusCode).toBe(404)
     expect(res.json().error).toMatch(/plan no encontrado/i)
+    // El plan se comprueba ANTES de escribir: no queda ningún archivo huérfano del alumno
+    expect(receiptFilesOf(memberAId)).toEqual([])
+  })
+
+  it('planId que no es uuid → 400 sin escribir archivo', async () => {
+    for (const f of receiptFilesOf(memberAId)) fs.unlinkSync(path.join(RECEIPTS_DIR, f))
+    const boundary = 'test-boundary-nouuid'
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/payments/transfer/receipt?planId=not-a-uuid',
+      headers: { authorization: `Bearer ${memberAToken}`, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: buildMultipartBody(boundary, 'c.jpg', JPEG_BYTES),
+    })
+    expect(res.statusCode).toBe(400)
+    expect(receiptFilesOf(memberAId)).toEqual([])
+  })
+
+  it('mimetype image/jpeg declarado pero contenido no es imagen/PDF → 400 y no se guarda', async () => {
+    for (const f of receiptFilesOf(memberAId)) fs.unlinkSync(path.join(RECEIPTS_DIR, f))
+    const boundary = 'test-boundary-fakejpeg'
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/payments/transfer/receipt?planId=' + planId,
+      headers: { authorization: `Bearer ${memberAToken}`, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: buildMultipartBody(boundary, 'c.jpg', Buffer.from('<script>alert(1)</script>'), 'image/jpeg'),
+    })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error).toMatch(/Formato no permitido/)
+    expect(receiptFilesOf(memberAId)).toEqual([])
+  })
+
+  it('si ya hay una transferencia pendiente (409/400 de negocio) no deja el archivo huérfano', async () => {
+    for (const f of receiptFilesOf(memberAId)) fs.unlinkSync(path.join(RECEIPTS_DIR, f))
+    const mk = (b: string) => app.inject({
+      method: 'POST',
+      url: '/api/payments/transfer/receipt?planId=' + planId,
+      headers: { authorization: `Bearer ${memberAToken}`, 'content-type': `multipart/form-data; boundary=${b}` },
+      payload: buildMultipartBody(b, 'c.jpg', JPEG_BYTES),
+    })
+    const first = await mk('b-orphan-1')
+    expect(first.statusCode).toBe(201)
+    createdMembershipIds.push(first.json().id)
+    const filesAfterFirst = receiptFilesOf(memberAId)
+    expect(filesAfterFirst).toHaveLength(1)
+    const second = await mk('b-orphan-2')
+    expect(second.statusCode).toBe(400)
+    expect(receiptFilesOf(memberAId)).toEqual(filesAfterFirst)
+    // la extensión sale del contenido (JPEG), no del nombre
+    expect(filesAfterFirst[0]).toMatch(/\.jpg$/)
+    // limpiar
+    for (const f of filesAfterFirst) fs.unlinkSync(path.join(RECEIPTS_DIR, f))
+    await prisma.membership.deleteMany({ where: { id: first.json().id } })
   })
 
   // Hallazgo QA H02 (qa/reports/2026-10-30-2300/alumno-api.md): request sin
@@ -1111,8 +1172,8 @@ describe('Transfer: Bug 4 (HTTP) — 2 POST /transfer/receipt concurrentes, mism
 
     const boundary1 = 'test-boundary-race-submit-1'
     const boundary2 = 'test-boundary-race-submit-2'
-    const body1 = buildMultipartBody(boundary1, 'comprobante1.jpg', Buffer.from('fake-image-bytes-1'))
-    const body2 = buildMultipartBody(boundary2, 'comprobante2.jpg', Buffer.from('fake-image-bytes-2'))
+    const body1 = buildMultipartBody(boundary1, 'comprobante1.jpg', JPEG_BYTES)
+    const body2 = buildMultipartBody(boundary2, 'comprobante2.jpg', JPEG_BYTES)
 
     const [res1, res2] = await Promise.all([
       app.inject({
@@ -1133,6 +1194,7 @@ describe('Transfer: Bug 4 (HTTP) — 2 POST /transfer/receipt concurrentes, mism
     expect(statusCodes).toEqual([201, 400])
 
     const winner = res1.statusCode === 201 ? res1 : res2
+    for (const f of receiptFilesOf(memberAId)) fs.unlinkSync(path.join(RECEIPTS_DIR, f))
     const loser = res1.statusCode === 400 ? res1 : res2
     expect(loser.json().error).toMatch(/pendiente de revisión/i)
     createdMembershipIds.push(winner.json().id)
